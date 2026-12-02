@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import tempfile
+import threading
 from unittest.mock import patch
 
 import torch
@@ -24,6 +25,7 @@ from transformers.distributed.sharding_utils import DtensorShardOperation
 from transformers.distributed.tensor_parallel import (
     ALL_PARALLEL_STYLES,
     ColwiseParallel,
+    EmbeddingParallel,
     PackedColwiseParallel,
     PackedRowwiseParallel,
     RowwiseParallel,
@@ -31,7 +33,7 @@ from transformers.distributed.tensor_parallel import (
 )
 from transformers.testing_utils import TestCasePlus, is_tensor_parallel_test
 
-from ..distributed_testing_utils import run_distributed
+from ..distributed_testing_utils import _get_rank_device, run_distributed
 
 
 def _tiny_llama_config(**kwargs):
@@ -388,3 +390,107 @@ class TestTensorParallelTiedWeights(TestCasePlus):
             model.save_pretrained(tmp_dir)
             _tiny_llama_config(tie_word_embeddings=True).save_pretrained(tmp_dir)
             run_distributed(world_size=2)(_test_checkpoint_with_both_tied_keys_impl)(tmp_dir, equal)
+
+
+class _ScaledEmbedding(torch.nn.Embedding):
+    def forward(self, input):
+        return super().forward(input) * 2.0
+
+
+def _test_forward_in_another_thread_impl(_rank, model_path):
+    model_tp = LlamaForCausalLM.from_pretrained(
+        model_path, distributed_config=DistributedConfig(tp_size=dist.get_world_size())
+    )
+    model = LlamaForCausalLM.from_pretrained(model_path).to(model_tp.device)
+    input_ids = torch.arange(10, device=model_tp.device)[None]
+    outputs = []
+
+    def forward():
+        try:
+            with torch.no_grad():
+                outputs.append(model_tp(input_ids).logits)
+        except Exception as error:
+            outputs.append(error)
+
+    forward()
+    thread = threading.Thread(target=forward)
+    thread.start()
+    thread.join()
+    if isinstance(outputs[1], Exception):
+        raise outputs[1]
+    with torch.no_grad():
+        torch.testing.assert_close(outputs[1].cpu(), model(input_ids).logits.cpu())
+
+
+def _test_vocab_parallel_embedding_edge_cases_impl(rank):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate
+
+    device = _get_rank_device(rank)
+    mesh = init_device_mesh(device.type, (dist.get_world_size(),), mesh_dim_names=("tp",))
+
+    def make_pair(emb_cls, num_embeddings, embedding_dim, padding_idx=None, use_local_output=True):
+        torch.manual_seed(0)
+        ref = emb_cls(num_embeddings, embedding_dim, padding_idx=padding_idx).to(device)
+        tp = emb_cls(num_embeddings, embedding_dim, padding_idx=padding_idx).to(device)
+        tp.weight.data.copy_(ref.weight.data)
+        style = EmbeddingParallel(shard_dim=0, use_local_output=use_local_output)
+        style.shard_param(tp, "weight", mesh)
+        style.install_forward(tp, mesh)
+        return ref, tp
+
+    # 1. Uneven vocab (9 rows -> 5 and 4) with padding_idx on rank 0, rank 1, or None: forward + backward
+    input_ids = torch.tensor([[0, 2, 5, 7, 8]], device=device)
+    grad_out = torch.arange(input_ids.numel() * 4, dtype=torch.float32, device=device).view(1, 5, 4)
+    for padding_idx in (None, 0, 7):
+        ref, tp = make_pair(torch.nn.Embedding, num_embeddings=9, embedding_dim=4, padding_idx=padding_idx)
+        ref_out = ref(input_ids)
+        tp_out = tp(input_ids)
+        torch.testing.assert_close(tp_out.cpu(), ref_out.cpu())
+        ref_out.backward(grad_out)
+        tp_out.backward(grad_out)
+        torch.testing.assert_close(tp.weight.grad.full_tensor().cpu(), ref.weight.grad.cpu())
+
+        # Keyword `input=` and inference path
+        with torch.no_grad():
+            torch.testing.assert_close(tp(input=input_ids).cpu(), ref(input=input_ids).cpu())
+
+    # 2. Empty local shard (1 row across 2 ranks -> rank 0 holds 1 row, rank 1 holds 0 rows)
+    tiny_ids = torch.tensor([[0, 0]], device=device)
+    tiny_grad = torch.ones((1, 2, 4), dtype=torch.float32, device=device)
+    ref, tp = make_pair(torch.nn.Embedding, num_embeddings=1, embedding_dim=4)
+    ref_out = ref(tiny_ids)
+    tp_out = tp(tiny_ids)
+    torch.testing.assert_close(tp_out.cpu(), ref_out.cpu())
+    ref_out.backward(tiny_grad)
+    tp_out.backward(tiny_grad)
+    torch.testing.assert_close(tp.weight.grad.full_tensor().cpu(), ref.weight.grad.cpu())
+
+    # 3. Custom nn.Embedding subclass falls back to original_forward with local params & padding_idx
+    ref, tp = make_pair(_ScaledEmbedding, num_embeddings=9, embedding_dim=4, padding_idx=7)
+    ref_out = ref(input_ids)
+    tp_out = tp(input_ids)
+    torch.testing.assert_close(tp_out.cpu(), ref_out.cpu())
+    ref_out.backward(grad_out)
+    tp_out.backward(grad_out)
+    torch.testing.assert_close(tp.weight.grad.full_tensor().cpu(), ref.weight.grad.cpu())
+
+    # 4. use_local_output=False returns a Replicate DTensor
+    ref, tp = make_pair(torch.nn.Embedding, num_embeddings=9, embedding_dim=4, use_local_output=False)
+    with torch.no_grad():
+        tp_out = tp(input_ids)
+        assert isinstance(tp_out, DTensor) and tp_out.placements == (Replicate(),)
+        torch.testing.assert_close(tp_out.to_local().cpu(), ref(input_ids).cpu())
+
+
+@is_tensor_parallel_test
+class TestTensorParallelVocabEmbedding(TestCasePlus):
+    def test_forward_in_another_thread(self):
+        """A forward in a different thread than the first one must not rely on thread-local DTensor caches."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            LlamaForCausalLM(_tiny_llama_config()).save_pretrained(tmp_dir)
+            run_distributed(world_size=2)(_test_forward_in_another_thread_impl)(tmp_dir)
+
+    def test_vocab_parallel_embedding_edge_cases(self):
+        """Uneven vocab, padding_idx across ranks, keyword args, empty shards, subclasses, and DTensor output."""
+        run_distributed(world_size=2)(_test_vocab_parallel_embedding_edge_cases_impl)()

@@ -23,6 +23,7 @@ if is_torch_available():
 
 if is_torch_distributed_available():
     import torch.distributed as dist
+    from torch.distributed._functional_collectives import all_reduce as funcol_all_reduce
     from torch.distributed._functional_collectives import wait_tensor
     from torch.distributed.tensor import DTensor
 
@@ -98,13 +99,30 @@ def _use_local_dtensor_params(module):
 if is_torch_distributed_available():
 
     class _AllReduceForward(torch.autograd.Function):
-        """Allreduce-sum forward, identity backward."""
+        """Allreduce-sum forward, identity backward.
+
+        `apply` skips the `autograd.Function` wrapper when no gradient can flow (inference), and uses functional
+        collectives under `torch.compile` to avoid graph breaks from in-place `dist.all_reduce`.
+        """
+
+        @staticmethod
+        def _all_reduce(x, process_group):
+            if torch.compiler.is_compiling():
+                return wait_tensor(funcol_all_reduce(x, "sum", process_group))
+            dist.all_reduce(x, group=process_group)
+            return x
+
+        @classmethod
+        def apply(cls, x, process_group):
+            if dist.get_world_size(process_group) <= 1:
+                return x
+            if torch.is_grad_enabled() and x.requires_grad:
+                return super().apply(x, process_group)
+            return cls._all_reduce(x, process_group)
 
         @staticmethod
         def forward(ctx, x, process_group):
-            if dist.get_world_size(process_group) > 1:
-                dist.all_reduce(x, group=process_group)
-            return x
+            return _AllReduceForward._all_reduce(x, process_group)
 
         @staticmethod
         def backward(ctx, grad):

@@ -126,15 +126,20 @@ class TensorParallelLayer:
             local, mesh, [Shard(-1)], run_check=False, shape=shape, stride=torch.empty(shape, device="meta").stride()
         )
 
+    def forward(self, module, original_forward, mesh, *args, **kwargs):
+        """Run pre / around / post transforms around `original_forward`. Subclasses whose pre and post steps share
+        per-call state can override this directly instead of overriding `install_forward`."""
+        args, kwargs = self.transform_inputs_pre_forward(module, args, kwargs, mesh)
+        with self.context_around_forward(module, mesh):
+            output = original_forward(*args, **kwargs)
+        return self.transform_output_post_forward(module, output, mesh)
+
     def install_forward(self, module, mesh):
-        """Install pre / around / post transforms by replacing module.forward."""
+        """Install `self.forward` by replacing `module.forward`."""
         original_forward = module.forward
 
         def tp_forward(*args, **kwargs):
-            args, kwargs = self.transform_inputs_pre_forward(module, args, kwargs, mesh)
-            with self.context_around_forward(module, mesh):
-                output = original_forward(*args, **kwargs)
-            return self.transform_output_post_forward(module, output, mesh)
+            return self.forward(module, original_forward, mesh, *args, **kwargs)
 
         module.forward = tp_forward
         return module
@@ -353,6 +358,103 @@ class EmbeddingParallel(TensorParallelLayer):
         if output.placements != (Replicate(),):
             output = output.redistribute(placements=[Replicate()])
         return output.to_local() if self.use_local_output else output
+
+    def forward(self, module, original_forward, mesh, *args, **kwargs):
+        """Vocab-parallel (`shard_dim=0`) lookup on plain tensors: each rank looks up the ids in its local slice of the
+        vocabulary, zeros out the rest, and sums across the TP group.
+
+        Bypassing DTensor's `_MaskPartial` dispatch keeps `outside` as a per-call local variable (safe across threads
+        and `torch.compile`) while `module.weight` stays a `DTensor` for tied weights, grad clipping, FSDP2, and
+        checkpointing.
+        """
+        if self.shard_dim != 0 or self.should_use_local_tensors(module):
+            return super().forward(module, original_forward, mesh, *args, **kwargs)
+
+        if args:
+            input_ids, rest_args = args[0], args[1:]
+        elif "input" in kwargs:
+            input_ids = kwargs.pop("input")
+            rest_args = ()
+        elif "input_ids" in kwargs:
+            input_ids = kwargs.pop("input_ids")
+            rest_args = ()
+        else:
+            return super().forward(module, original_forward, mesh, *args, **kwargs)
+
+        if isinstance(input_ids, DTensor):
+            input_ids = input_ids.redistribute(placements=[Replicate()]).to_local()
+
+        tp_mesh = mesh if mesh.ndim == 1 else mesh["tp"]
+        weight = module.weight
+        local_weight = weight.to_local() if isinstance(weight, DTensor) else weight
+        start, num_rows = self._local_rows(module, local_weight, tp_mesh)
+
+        if num_rows == 0:
+            output = torch.zeros(
+                (*input_ids.shape, module.embedding_dim),
+                dtype=local_weight.dtype,
+                device=local_weight.device,
+            )
+            if torch.is_grad_enabled() and local_weight.requires_grad:
+                # Keep `local_weight` in the autograd graph so backward still populates its grad on empty ranks.
+                output = output + local_weight.sum() * 0
+        else:
+            outside = (input_ids < start) | (input_ids >= start + num_rows)
+            local_ids = (input_ids - start).masked_fill_(outside, 0)
+            local_padding_idx = self._local_padding_idx(module.padding_idx, start, num_rows)
+
+            if type(module) is torch.nn.Embedding and not rest_args and not kwargs:
+                # Avoid mutating `module._parameters` / `module.padding_idx` so concurrent forwards stay thread-safe.
+                output = torch.nn.functional.embedding(
+                    local_ids,
+                    local_weight,
+                    local_padding_idx,
+                    module.max_norm,
+                    module.norm_type,
+                    module.scale_grad_by_freq,
+                    module.sparse,
+                )
+            else:
+                with _use_local_dtensor_params(module), _use_local_padding_idx(module, local_padding_idx):
+                    output = original_forward(local_ids, *rest_args, **kwargs)
+
+            mask = outside.unsqueeze(-1)
+            if torch.is_grad_enabled() and output.requires_grad:
+                output = output.masked_fill(mask, 0)
+            else:
+                output.masked_fill_(mask, 0)
+
+        if not self.use_local_output:
+            return self.transform_output_post_forward(module, output, tp_mesh)
+        return _AllReduceForward.apply(output, tp_mesh.get_group())
+
+    @staticmethod
+    def _local_rows(module, local_weight, tp_mesh) -> tuple[int, int]:
+        """The first row of the vocabulary this rank holds, and how many rows it holds."""
+        weight = module.weight
+        num_embeddings = weight.size(0) if isinstance(weight, DTensor) else module.num_embeddings
+        num_rows = local_weight.size(0)
+        rows_per_rank = -(-num_embeddings // tp_mesh.size())  # ceil, matching `torch.chunk`
+        start = min(rows_per_rank * tp_mesh.get_local_rank(), num_embeddings)
+        return start, num_rows
+
+    @staticmethod
+    def _local_padding_idx(padding_idx: int | None, start: int, num_rows: int) -> int | None:
+        if padding_idx is None:
+            return None
+        return padding_idx - start if start <= padding_idx < start + num_rows else None
+
+
+@contextlib.contextmanager
+def _use_local_padding_idx(module, local_padding_idx):
+    """Temporarily remap `module.padding_idx` to this rank's slice for custom `nn.Embedding` subclasses."""
+    padding_idx = module.padding_idx
+    if padding_idx is not None:
+        module.padding_idx = local_padding_idx
+    try:
+        yield
+    finally:
+        module.padding_idx = padding_idx
 
 
 class ReplicatedWithGradAllReduce(TensorParallelLayer):

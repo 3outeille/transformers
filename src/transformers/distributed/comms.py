@@ -375,6 +375,7 @@ comms_manager = CommsManager()
 # ---------------------------------------------------------------------------
 
 _SYMM_MEM_DTYPES = (torch.bfloat16, torch.float16, torch.float32) if is_torch_available() else ()
+_ACTIVE_SYMM_MEM: dict[str, SymmMemAllReduce] = {}
 
 
 class SymmMemAllReduce:
@@ -382,7 +383,8 @@ class SymmMemAllReduce:
 
     Allocates one shared symmetric workspace buffer up to `max_bytes` (before CUDA graph capture) and handles
     eligible inference CUDA tensors directly via `multimem_all_reduce_` (when NVLS multicast is ready) or
-    `two_shot_all_reduce_`. Ineligible calls return `None` to fall back to `CommsManager`'s baseline.
+    `two_shot_all_reduce_`. Under `torch.compile`, dispatches through `transformers::symm_mem_all_reduce` so
+    dynamic shapes trace without graph breaks. Ineligible calls fall back cleanly to `CommsManager`'s baseline.
     """
 
     def __init__(self, group, *, max_bytes: int | None = None, device: torch.device | None = None):
@@ -399,6 +401,19 @@ class SymmMemAllReduce:
         self._buffer = symm_mem.empty((max_bytes,), dtype=torch.uint8, device=self.device)
         handle = symm_mem.rendezvous(self._buffer, self.group_name)
         self._use_multimem = handle.multicast_ptr != 0
+        _ACTIVE_SYMM_MEM[self.group_name] = self
+
+    def _run_kernel(self, tensor: torch.Tensor, *, inplace: bool) -> torch.Tensor:
+        buf_view = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+        buf_view.copy_(tensor)
+        if self._use_multimem:
+            torch.ops.symm_mem.multimem_all_reduce_(buf_view, "sum", self.group_name)
+        else:
+            torch.ops.symm_mem.two_shot_all_reduce_(buf_view, "sum", self.group_name)
+        if inplace:
+            tensor.copy_(buf_view)
+            return tensor
+        return buf_view.clone()
 
     def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
         if (
@@ -406,31 +421,41 @@ class SymmMemAllReduce:
             or torch.is_grad_enabled()
             or not tensor.is_cuda
             or tensor.dtype not in _SYMM_MEM_DTYPES
-            or tensor.nbytes == 0
-            or tensor.nbytes > self.max_bytes
             or (group is not self.group and _group_ranks(group) != self._ranks)
         ):
             return None
 
-        # View the pre-allocated symmetric byte buffer as `tensor.dtype` with `tensor.shape`.
-        buf_view = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
-        buf_view.copy_(tensor)
-        if self._use_multimem:
-            torch.ops.symm_mem.multimem_all_reduce_(buf_view, "sum", self.group_name)
-        else:
-            torch.ops.symm_mem.two_shot_all_reduce_(buf_view, "sum", self.group_name)
-        tensor.copy_(buf_view)
-        return tensor
+        # Under torch.compile, route through the traceable custom op so symbolic shapes never touch `.nbytes`.
+        if torch.compiler.is_compiling():
+            return torch.ops.transformers.symm_mem_all_reduce(tensor, self.group_name)
+
+        if tensor.nbytes == 0 or tensor.nbytes > self.max_bytes:
+            return None
+        return self._run_kernel(tensor, inplace=True)
 
     def destroy(self) -> None:
+        _ACTIVE_SYMM_MEM.pop(self.group_name, None)
         self._buffer = None
 
 
 # ---------------------------------------------------------------------------
-# 4. Traceable fused op & FX compiler passes (coalescing + AR+Res+RMSNorm)
+# 4. Traceable custom ops & FX compiler passes (coalescing + AR+Res+RMSNorm)
 # ---------------------------------------------------------------------------
 
 if is_torch_available():
+
+    @torch.library.custom_op("transformers::symm_mem_all_reduce", mutates_args=())
+    def _symm_mem_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+        handler = _ACTIVE_SYMM_MEM.get(group_name)
+        if handler is not None and handler._buffer is not None and 0 < tensor.nbytes <= handler.max_bytes:
+            return handler._run_kernel(tensor, inplace=False)
+        out = tensor.clone()
+        dist.all_reduce(out, group=_resolve_group(group_name))
+        return out
+
+    @_symm_mem_all_reduce_op.register_fake
+    def _(tensor, group_name):
+        return torch.empty_like(tensor)
 
     @torch.library.custom_op("transformers::all_reduce_add_rms_norm", mutates_args=())
     def _all_reduce_add_rms_norm_op(
@@ -447,6 +472,11 @@ if is_torch_available():
         return torch.empty_like(residual), torch.empty_like(residual)
 
 
+_SYMM_AR_TARGETS = (
+    (torch.ops.transformers.symm_mem_all_reduce, torch.ops.transformers.symm_mem_all_reduce.default)
+    if is_torch_available()
+    else ()
+)
 _ALL_REDUCE_TARGETS = (
     (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
     if is_torch_available()
@@ -474,10 +504,10 @@ def _is_shape_only_node(node: torch.fx.Node) -> bool:
 
 
 def _match_all_reduce_chain(node: torch.fx.Node):
-    """Unwrap optional single-user shape ops + `wait_tensor` around `_c10d_functional.all_reduce`.
+    """Unwrap optional single-user shape ops + optional `wait_tensor` around an all-reduce node.
 
-    Matches both pre-AOT (Dynamo) and post-AOT (Inductor `post_grad_custom_post_pass`) FX graphs.
-    Returns `(ar_node, wait_node, shape_ops)` or `None` if `node` is not a single-user all-reduce output.
+    Matches `_c10d_functional.all_reduce` (pre-AOT or post-AOT) and `transformers::symm_mem_all_reduce`.
+    Returns `(ar_node, wait_node_or_none, group_name, shape_ops)` or `None`.
     """
     shape_ops = []
     cur = node
@@ -487,6 +517,13 @@ def _match_all_reduce_chain(node: torch.fx.Node):
         shape_ops.append(cur)
         cur = cur.args[0]
 
+    # Case 1: direct custom op `transformers::symm_mem_all_reduce(tensor, group_name)`
+    if cur.op == "call_function" and cur.target in _SYMM_AR_TARGETS:
+        if len(cur.users) != 1:
+            return None
+        return cur, None, cur.args[1], list(reversed(shape_ops))
+
+    # Case 2: functional collective `wait_tensor(_c10d_functional.all_reduce(tensor, "sum", group_name))`
     if cur.op != "call_function" or cur.target not in _WAIT_TENSOR_TARGETS:
         return None
     if len(cur.users) != 1:
@@ -496,10 +533,10 @@ def _match_all_reduce_chain(node: torch.fx.Node):
     ar_node = wait_node.args[0]
     if ar_node.op != "call_function" or ar_node.target not in _ALL_REDUCE_TARGETS:
         return None
-    if len(ar_node.users) != 1:
+    if len(ar_node.users) != 1 or ar_node.args[1] != "sum":
         return None
 
-    return ar_node, wait_node, list(reversed(shape_ops))
+    return ar_node, wait_node, ar_node.args[2], list(reversed(shape_ops))
 
 
 def _replay_shape_ops(graph: torch.fx.Graph, value: torch.fx.Node, shape_ops: list[torch.fx.Node]) -> torch.fx.Node:
@@ -545,24 +582,26 @@ def coalesce_sibling_all_reduces(graph_or_gm: torch.fx.Graph | torch.fx.GraphMod
         if lhs_match is None or rhs_match is None:
             continue
 
-        lhs_ar, lhs_wait, lhs_shapes = lhs_match
-        rhs_ar, rhs_wait, rhs_shapes = rhs_match
-        lhs_op, lhs_group = lhs_ar.args[1], lhs_ar.args[2]
-        rhs_op, rhs_group = rhs_ar.args[1], rhs_ar.args[2]
-        if lhs_op != "sum" or rhs_op != "sum" or not _same_group_ranks(lhs_group, rhs_group):
+        lhs_ar, lhs_wait, lhs_group, lhs_shapes = lhs_match
+        rhs_ar, rhs_wait, rhs_group, rhs_shapes = rhs_match
+        if not _same_group_ranks(lhs_group, rhs_group):
             continue
 
         with graph.inserting_before(node):
             lhs_val = _replay_shape_ops(graph, lhs_ar.args[0], lhs_shapes)
             rhs_val = _replay_shape_ops(graph, rhs_ar.args[0], rhs_shapes)
             summed = graph.call_function(node.target, (lhs_val, rhs_val), node.kwargs)
-            reduced = graph.call_function(lhs_ar.target, (summed, "sum", lhs_group))
-            waited = graph.call_function(lhs_wait.target, (reduced,))
+            if lhs_wait is not None:
+                reduced = graph.call_function(lhs_ar.target, (summed, "sum", lhs_group))
+                result = graph.call_function(lhs_wait.target, (reduced,))
+            else:
+                result = graph.call_function(lhs_ar.target, (summed, lhs_group))
 
-        node.replace_all_uses_with(waited)
+        node.replace_all_uses_with(result)
         graph.erase_node(node)
-        for dead in (*reversed(lhs_shapes), lhs_wait, lhs_ar, *reversed(rhs_shapes), rhs_wait, rhs_ar):
-            if len(dead.users) == 0:
+        dead_nodes = [*reversed(lhs_shapes), lhs_wait, lhs_ar, *reversed(rhs_shapes), rhs_wait, rhs_ar]
+        for dead in dead_nodes:
+            if dead is not None and len(dead.users) == 0:
                 graph.erase_node(dead)
         changed = True
 
@@ -606,10 +645,7 @@ def fuse_all_reduce_add_rms_norm(graph_or_gm: torch.fx.Graph | torch.fx.GraphMod
                 continue
             residual = add_node.args[1]
 
-        ar_node, wait_node, shape_ops = ar_match
-        if ar_node.args[1] != "sum":
-            continue
-        group_name = ar_node.args[2]
+        ar_node, wait_node, group_name, shape_ops = ar_match
 
         with graph.inserting_before(norm_node):
             partial = _replay_shape_ops(graph, ar_node.args[0], shape_ops)
@@ -630,7 +666,7 @@ def fuse_all_reduce_add_rms_norm(graph_or_gm: torch.fx.Graph | torch.fx.GraphMod
         if len(add_node.users) == 0:
             graph.erase_node(add_node)
         for dead in (*reversed(shape_ops), wait_node, ar_node):
-            if len(dead.users) == 0:
+            if dead is not None and len(dead.users) == 0:
                 graph.erase_node(dead)
         changed = True
 

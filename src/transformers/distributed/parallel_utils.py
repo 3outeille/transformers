@@ -22,9 +22,9 @@ if is_torch_available():
     import torch
 
 if is_torch_distributed_available():
-    import torch.distributed as dist
-    from torch.distributed._functional_collectives import wait_tensor
     from torch.distributed.tensor import DTensor
+
+    from .comms import _AllReduceBackward, _AllReduceForward, _WaitTensor  # noqa: F401
 
 
 class ParallelInterface(GeneralInterface):
@@ -93,60 +93,3 @@ def _use_local_dtensor_params(module):
                     replacement,
                     requires_grad=current.requires_grad,
                 )
-
-
-if is_torch_distributed_available():
-
-    class _AllReduceForward(torch.autograd.Function):
-        """Allreduce-sum forward, identity backward."""
-
-        @staticmethod
-        def forward(ctx, x, process_group):
-            if dist.get_world_size(process_group) > 1:
-                dist.all_reduce(x, group=process_group)
-            return x
-
-        @staticmethod
-        def backward(ctx, grad):
-            return grad, None
-
-    class _AllReduceBackward(torch.autograd.Function):
-        """Identity forward, allreduce-sum backward.
-
-        Used for MoE routing weights: the forward value is replicated (same on all
-        ranks), but the backward gradient is partial (each rank has 1/tp_size from
-        its expert shard). We need to sum the partial gradients without dividing by
-        world_size, which is what DTensor's Replicate backward does incorrectly.
-
-        `apply` returns `x` as is when no gradient can flow: at inference the per-call overhead of an
-        `autograd.Function` compounds across layers, e.g. in eager decode.
-        """
-
-        @classmethod
-        def apply(cls, x, process_group):
-            if torch.is_grad_enabled() and x.requires_grad:
-                return super().apply(x, process_group)
-            return x
-
-        @staticmethod
-        def forward(ctx, x, process_group):
-            ctx.process_group = process_group
-            return x
-
-        @staticmethod
-        def backward(ctx, grad):
-            grad = grad.contiguous()
-            dist.all_reduce(grad, group=ctx.process_group)
-            return grad, None
-
-    class _WaitTensor(torch.autograd.Function):
-        """Wait on a functional collective's result, identity backward (`wait_tensor` has no autograd kernel before
-        torch 2.11)."""
-
-        @staticmethod
-        def forward(ctx, x):
-            return wait_tensor(x)
-
-        @staticmethod
-        def backward(ctx, grad):
-            return grad

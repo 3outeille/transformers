@@ -28,10 +28,7 @@ _import_structure = {
     "comms": [
         "CommsManager",
         "SymmMemAllReduce",
-        "coalesce_sibling_all_reduces",
-        "comms_fx_pass",
         "comms_manager",
-        "fuse_all_reduce_add_rms_norm",
     ],
     "configuration_utils": ["DistributedConfig"],
     "fsdp": ["is_fsdp_enabled", "is_fsdp_managed_module", "verify_fsdp_plan"],
@@ -55,10 +52,7 @@ if TYPE_CHECKING:
     from .comms import (
         CommsManager,
         SymmMemAllReduce,
-        coalesce_sibling_all_reduces,
-        comms_fx_pass,
         comms_manager,
-        fuse_all_reduce_add_rms_norm,
     )
     from .configuration_utils import (
         DistributedConfig,

@@ -26,8 +26,6 @@ from transformers.distributed.comms import (
     CommsManager,
     SymmMemAllReduce,
     _find_coalescable_moe_blocks,
-    coalesce_sibling_all_reduces,
-    comms_fx_pass,
     comms_manager,
 )
 from transformers.distributed.tensor_parallel import RowwiseParallel
@@ -220,7 +218,6 @@ def _test_overrides_and_teardown_impl(rank):
         cleaned_up = True
 
     mgr.register("all_reduce", fast_override, teardown=teardown)
-    assert mgr.has_override("all_reduce")
 
     with torch.no_grad():
         small = torch.ones((2, 4), device=dev)
@@ -235,10 +232,10 @@ def _test_overrides_and_teardown_impl(rank):
 
     mgr.destroy()
     assert cleaned_up
-    assert not mgr.has_override("all_reduce")
+    assert not mgr._overrides
 
 
-def _test_fx_coalesce_and_fuse_passes_impl(rank):
+def _test_reduce_once_under_torch_compile_fullgraph_impl(rank):
     pg = dist.group.WORLD
     world_size = dist.get_world_size(pg)
     dev = torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
@@ -249,91 +246,32 @@ def _test_fx_coalesce_and_fuse_passes_impl(rank):
     tp_group = tp_mesh.get_group()
     ep_group = ep_mesh.get_group()
 
-    # 1. `coalesce_sibling_all_reduces`: 2D routed reshaped to 3D + 3D shared -> 1 all_reduce
-    def linear_moe(a, b):
-        routed = comms_manager.all_reduce(a, ep_group).view(2, 4, 8)
-        shared = comms_manager.all_reduce(b, tp_group)
-        return routed + shared
+    class SiblingARBlock(nn.Module):
+        def forward(self, a, b):
+            routed = comms_manager.all_reduce(a, ep_group).view(2, 4, 8)
+            shared = comms_manager.all_reduce(b, tp_group)
+            return routed + shared
 
+    block = SiblingARBlock()
     a = torch.full((8, 8), float(rank + 1), device=dev)
     b = torch.full((2, 4, 8), float(rank + 10), device=dev)
     with torch.no_grad():
-        ref = linear_moe(a.clone(), b.clone())
+        ref = block(a.clone(), b.clone())
 
-    captured_counts = []
+    comms_manager.reduce_once(block, tp_group, only_when=lambda: not torch.is_grad_enabled())
 
     ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
+    ar_counts = []
 
-    def backend_coalesce(gm, example_inputs):
-        before = sum(1 for n in gm.graph.nodes if n.target in ar_targets)
-        gm = coalesce_sibling_all_reduces(gm)
-        after = sum(1 for n in gm.graph.nodes if n.target in ar_targets)
-        captured_counts.append((before, after))
+    def count_backend(gm, example_inputs):
+        ar_counts.append(sum(1 for n in gm.graph.nodes if n.target in ar_targets))
         return gm
 
-    compiled_linear = torch.compile(linear_moe, backend=backend_coalesce, fullgraph=True)
+    compiled = torch.compile(block, backend=count_backend, fullgraph=True)
     with torch.no_grad():
-        out = compiled_linear(a, b)
-    assert captured_counts == [(2, 1)], f"Expected 2 -> 1 all_reduces, got {captured_counts}"
+        out = compiled(a, b)
+    assert ar_counts == [1], f"Expected 1 all_reduce node in compiled FX graph, got {ar_counts}"
     torch.testing.assert_close(out, ref)
-
-    # 2. Negative control: non-linear RMSNorm between all_reduce and add must NOT coalesce
-    weight = torch.ones(8, device=dev)
-
-    def nonlinear_moe(a, b):
-        routed = F.rms_norm(comms_manager.all_reduce(a, ep_group).view(2, 4, 8), (8,), weight, 1e-6)
-        shared = comms_manager.all_reduce(b, tp_group)
-        return routed + shared
-
-    captured_counts.clear()
-    compiled_nonlin = torch.compile(nonlinear_moe, backend=backend_coalesce, fullgraph=True)
-    with torch.no_grad():
-        out_nonlin = compiled_nonlin(a, b)
-        ref_nonlin = nonlinear_moe(a.clone(), b.clone())
-    assert captured_counts == [(2, 2)], f"Non-linear block should stay 2 -> 2, got {captured_counts}"
-    torch.testing.assert_close(out_nonlin, ref_nonlin)
-
-    # 3. `fuse_all_reduce_add_rms_norm`: fuses add(residual, ar(partial)) + rms_norm when override registered
-    fused_calls = 0
-
-    def fused_override(partial, residual, w, eps, group):
-        nonlocal fused_calls
-        fused_calls += 1
-        reduced = partial.clone()
-        dist.all_reduce(reduced, group=group)
-        new_res = residual + reduced
-        normed = F.rms_norm(new_res, (new_res.shape[-1],), w, eps)
-        return new_res, normed
-
-    def ar_res_norm(partial, residual, w):
-        new_res = residual + comms_manager.all_reduce(partial, tp_group)
-        normed = F.rms_norm(new_res, (8,), w, 1e-6)
-        return new_res, normed
-
-    fused_ops_seen = []
-
-    def backend_fuse(gm, example_inputs):
-        gm = comms_fx_pass(gm)
-        fused_ops_seen.append(
-            sum(1 for n in gm.graph.nodes if n.target is torch.ops.transformers.all_reduce_add_rms_norm.default)
-        )
-        return gm
-
-    comms_manager.destroy()
-    comms_manager.register("all_reduce_add_rms_norm", fused_override)
-    try:
-        residual = torch.randn(2, 4, 8, device=dev)
-        with torch.no_grad():
-            ref_res, ref_norm = ar_res_norm(b.clone(), residual, weight)
-        compiled_fused = torch.compile(ar_res_norm, backend=backend_fuse, fullgraph=True)
-        with torch.no_grad():
-            got_res, got_norm = compiled_fused(b, residual, weight)
-        assert fused_ops_seen == [1], f"Expected 1 fused op in FX graph, got {fused_ops_seen}"
-        assert fused_calls == 1, f"Expected fused override to be called once, got {fused_calls}"
-        torch.testing.assert_close(got_res, ref_res, atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(got_norm, ref_norm, atol=1e-5, rtol=1e-5)
-    finally:
-        comms_manager.destroy()
 
 
 def _test_symm_mem_override_and_cuda_graph_impl(rank):
@@ -379,6 +317,12 @@ def _test_symm_mem_override_and_cuda_graph_impl(rank):
             graph.replay()
             torch.cuda.synchronize()
             torch.testing.assert_close(static_out, torch.full_like(static_out, expected_sum * 3.0))
+
+        # 5. torch.compile(fullgraph=True) traces through `transformers::symm_mem_all_reduce`
+        compiled = torch.compile(lambda t: mgr.all_reduce(t, pg), fullgraph=True)
+        with torch.no_grad():
+            out_c = compiled(torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev))
+            torch.testing.assert_close(out_c, torch.full_like(out_c, expected_sum))
     finally:
         mgr.destroy()
 
@@ -465,8 +409,8 @@ class TestCommsManager(TestCasePlus):
     def test_overrides_and_teardown(self):
         run_distributed(world_size=2, backend="gloo")(_test_overrides_and_teardown_impl)()
 
-    def test_fx_coalesce_and_fuse_passes(self):
-        run_distributed(world_size=2, backend="gloo")(_test_fx_coalesce_and_fuse_passes_impl)()
+    def test_reduce_once_under_torch_compile_fullgraph(self):
+        run_distributed(world_size=2, backend="gloo")(_test_reduce_once_under_torch_compile_fullgraph_impl)()
 
     @require_torch_multi_gpu
     def test_symm_mem_override_and_cuda_graph(self):

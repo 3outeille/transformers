@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import tempfile
 
 import torch
@@ -33,38 +34,72 @@ from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
 
 # ---------------------------------------------------------------------------
-# Distributed worker implementations (spawned by `run_distributed`)
+# Small shared helpers
 # ---------------------------------------------------------------------------
 
 
-def _test_collectives_train_and_inference_impl(rank):
-    pg = dist.group.WORLD
-    world_size = dist.get_world_size(pg)
-    dev = torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
+def _device(rank: int) -> torch.device:
+    return torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
+
+
+def _rank_sum() -> float:
+    return float(sum(range(1, dist.get_world_size() + 1)))
+
+
+def _same_rank_tp_ep_meshes():
+    """Create two distinct ProcessGroups over the exact same ranks (simulating TP == EP)."""
+    device_type = "cuda" if dist.get_backend() == "nccl" else "cpu"
+    world_size = dist.get_world_size()
+    tp_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("tp",))
+    ep_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("ep",))
+    assert tp_mesh.get_group() is not ep_mesh.get_group()
+    return tp_mesh, ep_mesh
+
+
+@contextlib.contextmanager
+def _count_all_reduces(mgr: CommsManager = comms_manager):
+    """Spy on underlying `all_reduce` invocations without altering their execution."""
+    counter = [0]
+
+    def spy(_tensor, _group):
+        counter[0] += 1
+        return None
+
+    mgr.destroy()
+    mgr.register("all_reduce", spy)
+    try:
+        yield counter
+    finally:
+        mgr.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Distributed worker functions (each tests one focused contract)
+# ---------------------------------------------------------------------------
+
+
+def _collectives_train_and_inference(rank):
+    pg, world_size, dev, total = dist.group.WORLD, dist.get_world_size(), _device(rank), _rank_sum()
     mgr = CommsManager()
 
-    # 1. Inference all_reduce + all_gather + all_to_all
+    # Inference: all_reduce, all_gather, all_to_all
     with torch.no_grad():
-        x = torch.full((4, 8), float(rank + 1), device=dev)
-        out = mgr.all_reduce(x.clone(), pg)
-        expected_sum = sum(range(1, world_size + 1))
-        torch.testing.assert_close(out, torch.full_like(out, float(expected_sum)))
+        reduced = mgr.all_reduce(torch.full((4, 8), float(rank + 1), device=dev), pg)
+        torch.testing.assert_close(reduced, torch.full_like(reduced, total))
 
         gathered = mgr.all_gather(torch.full((2, 8), float(rank + 1), device=dev), pg)
-        assert gathered.shape == (2 * world_size, 8)
         for r in range(world_size):
             torch.testing.assert_close(gathered[2 * r : 2 * (r + 1)], torch.full((2, 8), float(r + 1), device=dev))
 
         splits = [2] * world_size
-        sent = torch.full((2 * world_size, 4), float(rank + 1), device=dev)
-        recvd = mgr.all_to_all(sent, splits, splits, pg)
+        recvd = mgr.all_to_all(torch.full((2 * world_size, 4), float(rank + 1), device=dev), splits, splits, pg)
         for r in range(world_size):
             torch.testing.assert_close(recvd[2 * r : 2 * (r + 1)], torch.full((2, 4), float(r + 1), device=dev))
 
-    # 2. Training all_reduce (identity backward) and all_reduce_backward (summed backward)
+    # Training: forward all_reduce (identity backward) + backward-only all_reduce (identity forward)
     x_fwd = torch.full((4, 8), float(rank + 1), device=dev, requires_grad=True)
     y_fwd = mgr.all_reduce(x_fwd, pg)
-    torch.testing.assert_close(y_fwd, torch.full_like(y_fwd, float(expected_sum)))
+    torch.testing.assert_close(y_fwd, torch.full_like(y_fwd, total))
     y_fwd.sum().backward()
     torch.testing.assert_close(x_fwd.grad, torch.ones_like(x_fwd))
 
@@ -72,15 +107,12 @@ def _test_collectives_train_and_inference_impl(rank):
     y_bwd = mgr.all_reduce_backward(x_bwd, pg)
     torch.testing.assert_close(y_bwd, x_bwd)
     (y_bwd * float(rank + 1)).sum().backward()
-    torch.testing.assert_close(x_bwd.grad, torch.full_like(x_bwd, float(expected_sum)))
+    torch.testing.assert_close(x_bwd.grad, torch.full_like(x_bwd, total))
 
 
-def _test_compile_fullgraph_train_and_inference_impl(rank):
-    pg = dist.group.WORLD
-    world_size = dist.get_world_size(pg)
-    dev = torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
+def _compile_fullgraph(rank):
+    pg, dev, total = dist.group.WORLD, _device(rank), _rank_sum()
     mgr = CommsManager()
-    expected_sum = float(sum(range(1, world_size + 1)))
 
     def fn(t):
         t = mgr.all_reduce_backward(t, pg)
@@ -88,169 +120,102 @@ def _test_compile_fullgraph_train_and_inference_impl(rank):
 
     compiled = torch.compile(fn, fullgraph=True)
 
-    # Inference (fullgraph=True, zero graph breaks)
     with torch.no_grad():
-        x_inf = torch.ones((4, 8), device=dev)
-        y_inf = compiled(x_inf)
-        torch.testing.assert_close(y_inf, torch.full_like(y_inf, expected_sum))
+        y_inf = compiled(torch.ones((4, 8), device=dev))
+        torch.testing.assert_close(y_inf, torch.full_like(y_inf, total))
 
-    # Training (fullgraph=True forward + backward)
     x_trn = torch.ones((4, 8), device=dev, requires_grad=True)
     y_trn = compiled(x_trn)
-    torch.testing.assert_close(y_trn, torch.full_like(y_trn, expected_sum))
+    torch.testing.assert_close(y_trn, torch.full_like(y_trn, total))
     y_trn.sum().backward()
-    # Backward multiplies upstream grad (1) by (rank+1), then all_reduce_backward sums across ranks.
-    torch.testing.assert_close(x_trn.grad, torch.full_like(x_trn, expected_sum))
+    torch.testing.assert_close(x_trn.grad, torch.full_like(x_trn, total))
 
 
-def _test_eager_moe_coalescing_with_bias_and_gate_impl(rank):
-    world_size = dist.get_world_size()
-    dev = torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
-    device_type = "cuda" if dev.type == "cuda" else "cpu"
-
-    # Two distinct ProcessGroup objects covering the exact same ranks (simulating TP + EP over same GPUs).
-    tp_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("tp",))
-    ep_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("ep",))
-    tp_group = tp_mesh.get_group()
-    ep_group = ep_mesh.get_group()
-    assert tp_group is not ep_group
-
-    torch.manual_seed(0)
-    hidden = 16
-    x = torch.randn(3, hidden, device=dev)
-
-    # Build a biased RowwiseParallel shared projection + a routed expert branch + replicated sigmoid gate.
-    ref_linear = nn.Linear(hidden, hidden, bias=True, device=dev)
-    gate_linear = nn.Linear(hidden, 1, bias=False, device=dev)
-    routed_weights = [torch.randn(hidden, hidden, device=dev) for _ in range(world_size)]
-
-    # Single-process reference: routed + sigmoid(gate(x)) * (x @ W_shared^T + b_shared)
-    with torch.no_grad():
-        ref_routed = sum(x @ w for w in routed_weights)
-        ref_shared = F.sigmoid(gate_linear(x)) * ref_linear(x)
-        ref_out = ref_routed + ref_shared
-
-    # Sharded module using RowwiseParallel (rank-0 bias) + routed all_reduce on ep_group.
-    class SharedLinear(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.down_proj = nn.Linear(hidden, hidden, bias=True, device=dev)
-            with torch.no_grad():
-                self.down_proj.weight.copy_(ref_linear.weight)
-                self.down_proj.bias.copy_(ref_linear.bias)
-
-        def forward(self, h):
-            # Input slice for this rank's shard of `down_proj` (in_features // world_size)
-            chunk = hidden // world_size
-            return self.down_proj(h[:, rank * chunk : (rank + 1) * chunk])
-
-    class MoEBlock(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.experts = nn.Module()
-            self.shared_expert = SharedLinear()
-            self.shared_expert_gate = gate_linear
-            self._ep_weight = routed_weights[rank]
-
-        def forward(self, h):
-            routed = comms_manager.all_reduce(h @ self._ep_weight, ep_group)
-            shared = F.sigmoid(self.shared_expert_gate(h)) * self.shared_expert(h)
-            return routed + shared
-
-    moe = MoEBlock()
-    style = RowwiseParallel()
-    style.shard_param(moe.shared_expert.down_proj, "weight", tp_mesh)
-    style.shard_param(moe.shared_expert.down_proj, "bias", tp_mesh)
-    # Materialize sharded weights from ref_linear onto this rank.
-    chunk = hidden // world_size
-    with torch.no_grad():
-        moe.shared_expert.down_proj.weight.to_local().copy_(ref_linear.weight[:, rank * chunk : (rank + 1) * chunk])
-        moe.shared_expert.down_proj.bias.to_local().copy_(ref_linear.bias)
-    style.install_forward(moe.shared_expert.down_proj, tp_mesh)
-
-    # Count actual underlying all_reduces via a spy override that returns None (falls through to baseline).
-    ar_calls = 0
-
-    def spy_override(tensor, group):
-        nonlocal ar_calls
-        ar_calls += 1
-        return None
-
-    comms_manager.destroy()
-    comms_manager.register("all_reduce", spy_override)
-    try:
-        # Unfused: 2 all_reduces (one on ep_group, one on tp_group).
-        with torch.no_grad():
-            unfused_out = moe(x)
-        assert ar_calls == 2, f"Expected 2 unfused all_reduces, got {ar_calls}"
-        torch.testing.assert_close(unfused_out, ref_out, atol=1e-5, rtol=1e-5)
-
-        # Coalesced via `reduce_once`: 1 all_reduce total, identical numerical result (including 1x bias!).
-        ar_calls = 0
-        comms_manager.reduce_once(moe, tp_group, only_when=lambda: not torch.is_grad_enabled())
-        with torch.no_grad():
-            coalesced_out = moe(x)
-        assert ar_calls == 1, f"Expected 1 coalesced all_reduce, got {ar_calls}"
-        torch.testing.assert_close(coalesced_out, ref_out, atol=1e-5, rtol=1e-5)
-    finally:
-        comms_manager.destroy()
-
-
-def _test_overrides_and_teardown_impl(rank):
-    pg = dist.group.WORLD
-    dev = torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
+def _overrides_and_teardown(rank):
+    pg, dev, world_size = dist.group.WORLD, _device(rank), float(dist.get_world_size())
     mgr = CommsManager()
+    hits, torn_down = 0, False
 
-    intercepted = 0
-    cleaned_up = False
-
-    def fast_override(tensor, group):
-        nonlocal intercepted
+    def small_only(tensor, group):
+        nonlocal hits
         if tensor.numel() > 16:
-            return None  # decline large tensors -> fall through to baseline
-        intercepted += 1
+            return None  # decline -> fall through to baseline
+        hits += 1
         out = tensor.clone()
         dist.all_reduce(out, group=group)
-        return out + 100.0  # sentinel proving override ran
+        return out + 100.0
 
     def teardown():
-        nonlocal cleaned_up
-        cleaned_up = True
+        nonlocal torn_down
+        torn_down = True
 
-    mgr.register("all_reduce", fast_override, teardown=teardown)
-
+    mgr.register("all_reduce", small_only, teardown=teardown)
     with torch.no_grad():
-        small = torch.ones((2, 4), device=dev)
-        out_small = mgr.all_reduce(small, pg)
-        assert intercepted == 1
-        torch.testing.assert_close(out_small, torch.full_like(small, float(dist.get_world_size()) + 100.0))
+        small = mgr.all_reduce(torch.ones((2, 4), device=dev), pg)
+        large = mgr.all_reduce(torch.ones((8, 8), device=dev), pg)
 
-        large = torch.ones((8, 8), device=dev)
-        out_large = mgr.all_reduce(large, pg)
-        assert intercepted == 1  # declined -> fell through to baseline
-        torch.testing.assert_close(out_large, torch.full_like(large, float(dist.get_world_size())))
+    assert hits == 1
+    torch.testing.assert_close(small, torch.full_like(small, world_size + 100.0))
+    torch.testing.assert_close(large, torch.full_like(large, world_size))
 
     mgr.destroy()
-    assert cleaned_up
-    assert not mgr._overrides
+    assert torn_down and not mgr._overrides
 
 
-def _test_reduce_once_under_torch_compile_fullgraph_impl(rank):
-    pg = dist.group.WORLD
-    world_size = dist.get_world_size(pg)
-    dev = torch.device(f"cuda:{rank}") if dist.get_backend() == "nccl" else torch.device("cpu")
-    device_type = "cuda" if dev.type == "cuda" else "cpu"
+def _moe_coalescing_with_bias_and_gate(rank):
+    dev, world_size, hidden = _device(rank), dist.get_world_size(), 16
+    chunk = hidden // world_size
+    tp_mesh, ep_mesh = _same_rank_tp_ep_meshes()
 
-    tp_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("tp",))
-    ep_mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("ep",))
-    tp_group = tp_mesh.get_group()
-    ep_group = ep_mesh.get_group()
+    torch.manual_seed(0)
+    x = torch.randn(3, hidden, device=dev)
+    ref_shared = nn.Linear(hidden, hidden, bias=True, device=dev)
+    gate = nn.Linear(hidden, 1, bias=False, device=dev)
+    routed_weights = [torch.randn(hidden, hidden, device=dev) for _ in range(world_size)]
+
+    with torch.no_grad():
+        ref_out = sum(x @ w for w in routed_weights) + F.sigmoid(gate(x)) * ref_shared(x)
+
+    # Rowwise-sharded biased linear + EP routed branch + replicated sigmoid gate
+    down_proj = nn.Linear(hidden, hidden, bias=True, device=dev)
+    style = RowwiseParallel()
+    style.shard_param(down_proj, "weight", tp_mesh)
+    style.shard_param(down_proj, "bias", tp_mesh)
+    with torch.no_grad():
+        down_proj.weight.to_local().copy_(ref_shared.weight[:, rank * chunk : (rank + 1) * chunk])
+        down_proj.bias.to_local().copy_(ref_shared.bias)
+    style.install_forward(down_proj, tp_mesh)
+
+    class MoE(nn.Module):
+        def forward(self, h):
+            routed = comms_manager.all_reduce(h @ routed_weights[rank], ep_mesh.get_group())
+            shared = F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
+            return routed + shared
+
+    moe = MoE()
+    with _count_all_reduces() as calls:
+        with torch.no_grad():
+            unfused = moe(x)
+        assert calls[0] == 2
+        torch.testing.assert_close(unfused, ref_out, atol=1e-5, rtol=1e-5)
+
+        calls[0] = 0
+        comms_manager.reduce_once(moe, tp_mesh.get_group(), only_when=lambda: not torch.is_grad_enabled())
+        with torch.no_grad():
+            coalesced = moe(x)
+        assert calls[0] == 1  # ep_group + tp_group collapsed to 1 AR, preserving 1x bias
+        torch.testing.assert_close(coalesced, ref_out, atol=1e-5, rtol=1e-5)
+
+
+def _reduce_once_under_compile(rank):
+    dev = _device(rank)
+    tp_mesh, ep_mesh = _same_rank_tp_ep_meshes()
 
     class SiblingARBlock(nn.Module):
         def forward(self, a, b):
-            routed = comms_manager.all_reduce(a, ep_group).view(2, 4, 8)
-            shared = comms_manager.all_reduce(b, tp_group)
-            return routed + shared
+            return comms_manager.all_reduce(a, ep_mesh.get_group()).view(2, 4, 8) + comms_manager.all_reduce(
+                b, tp_mesh.get_group()
+            )
 
     block = SiblingARBlock()
     a = torch.full((8, 8), float(rank + 1), device=dev)
@@ -258,52 +223,44 @@ def _test_reduce_once_under_torch_compile_fullgraph_impl(rank):
     with torch.no_grad():
         ref = block(a.clone(), b.clone())
 
-    comms_manager.reduce_once(block, tp_group, only_when=lambda: not torch.is_grad_enabled())
+    comms_manager.reduce_once(block, tp_mesh.get_group(), only_when=lambda: not torch.is_grad_enabled())
 
     ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
-    ar_counts = []
+    ar_nodes = []
 
-    def count_backend(gm, example_inputs):
-        ar_counts.append(sum(1 for n in gm.graph.nodes if n.target in ar_targets))
+    def count_nodes(gm, _example_inputs):
+        ar_nodes.append(sum(1 for n in gm.graph.nodes if n.target in ar_targets))
         return gm
 
-    compiled = torch.compile(block, backend=count_backend, fullgraph=True)
+    compiled = torch.compile(block, backend=count_nodes, fullgraph=True)
     with torch.no_grad():
         out = compiled(a, b)
-    assert ar_counts == [1], f"Expected 1 all_reduce node in compiled FX graph, got {ar_counts}"
+    assert ar_nodes == [1], f"Expected 1 compiled all_reduce node, got {ar_nodes}"
     torch.testing.assert_close(out, ref)
 
 
-def _test_symm_mem_override_and_cuda_graph_impl(rank):
+def _symm_mem_and_cuda_graph(rank):
     torch.cuda.set_device(rank)
-    pg = dist.group.WORLD
-    world_size = dist.get_world_size(pg)
-    dev = torch.device(f"cuda:{rank}")
-    expected_sum = float(sum(range(1, world_size + 1)))
-
+    pg, dev, total = dist.group.WORLD, torch.device(f"cuda:{rank}"), _rank_sum()
     mgr = CommsManager()
     symm = SymmMemAllReduce(pg, max_bytes=64 * 1024, device=dev)
     mgr.register("all_reduce", symm, teardown=symm.destroy)
+
     try:
-        # 1. Small inference tensor hits SymmMem
+        # Small tensor -> SymmMem; large tensor (> 64 KiB) -> NCCL fallback
         with torch.no_grad():
-            small = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
-            out_small = mgr.all_reduce(small, pg)
-            torch.testing.assert_close(out_small, torch.full_like(small, expected_sum))
+            for shape in ((4, 1024), (64, 1024)):
+                t = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
+                torch.testing.assert_close(mgr.all_reduce(t, pg), torch.full_like(t, total))
 
-            # 2. Large tensor (> 64 KiB) returns None from SymmMem and falls back to NCCL cleanly
-            large = torch.full((64, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
-            out_large = mgr.all_reduce(large, pg)
-            torch.testing.assert_close(out_large, torch.full_like(large, expected_sum))
-
-        # 3. Training tensor declines SymmMem and uses differentiable baseline
+        # Training -> declines SymmMem, preserves autograd
         trn = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev, requires_grad=True)
-        out_trn = mgr.all_reduce(trn, pg)
-        torch.testing.assert_close(out_trn, torch.full_like(trn, expected_sum))
-        out_trn.sum().backward()
+        out = mgr.all_reduce(trn, pg)
+        torch.testing.assert_close(out, torch.full_like(trn, total))
+        out.sum().backward()
         torch.testing.assert_close(trn.grad, torch.ones_like(trn))
 
-        # 4. CUDA graph capture + replay on SymmMem path
+        # CUDA graph capture + replay
         static_in = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
         static_out = torch.empty_like(static_in)
         with torch.no_grad():
@@ -316,108 +273,91 @@ def _test_symm_mem_override_and_cuda_graph_impl(rank):
             static_in.fill_(float((rank + 1) * 3))
             graph.replay()
             torch.cuda.synchronize()
-            torch.testing.assert_close(static_out, torch.full_like(static_out, expected_sum * 3.0))
+            torch.testing.assert_close(static_out, torch.full_like(static_out, total * 3.0))
 
-        # 5. torch.compile(fullgraph=True) traces through `transformers::symm_mem_all_reduce`
+        # torch.compile(fullgraph=True) via `transformers::symm_mem_all_reduce`
         compiled = torch.compile(lambda t: mgr.all_reduce(t, pg), fullgraph=True)
         with torch.no_grad():
-            out_c = compiled(torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev))
-            torch.testing.assert_close(out_c, torch.full_like(out_c, expected_sum))
+            x = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
+            torch.testing.assert_close(compiled(x), torch.full_like(x, total))
     finally:
         mgr.destroy()
 
 
-def _test_end_to_end_deepseek_v2_tp_ep_coalescing_impl(rank, model_dir):
+def _deepseek_v2_end_to_end(rank, model_dir):
     torch.cuda.set_device(rank)
     world_size = dist.get_world_size()
 
-    comms_manager.destroy()
-    try:
+    with _count_all_reduces() as calls:
         model_dist = DeepseekV2ForCausalLM.from_pretrained(
             model_dir,
             distributed_config=DistributedConfig(tp_size=world_size, ep_size=world_size),
             dtype=torch.float32,
         )
         model_ref = DeepseekV2ForCausalLM.from_pretrained(model_dir, dtype=torch.float32).to(model_dist.device)
+
         assert model_dist._comms_manager is comms_manager
+        assert all(getattr(layer.mlp, "_comms_reduce_once_installed", False) for layer in model_dist.model.layers)
 
-        # Both MoE layers must have eager coalescing installed automatically by `comms_manager.configure(...)`.
-        for layer in model_dist.model.layers:
-            assert getattr(layer.mlp, "_comms_reduce_once_installed", False)
-
-        # Spy on underlying all_reduce calls: 2 layers x (1 attention o_proj + 1 coalesced MoE) = 4 (not 6).
-        ar_calls = 0
-
-        def count_ar(tensor, group):
-            nonlocal ar_calls
-            ar_calls += 1
-            return None
-
-        comms_manager.register("all_reduce", count_ar)
         input_ids = torch.arange(8, device=model_dist.device).unsqueeze(0)
         with torch.no_grad():
             dist_logits = model_dist(input_ids).logits
             ref_logits = model_ref(input_ids).logits
 
-        assert ar_calls == 4, f"Expected 4 all_reduces (2 attn + 2 coalesced MoE), got {ar_calls}"
+        # 2 layers x (1 attention o_proj + 1 coalesced MoE) = 4 all_reduces instead of 6
+        assert calls[0] == 4, f"Expected 4 all_reduces, got {calls[0]}"
         torch.testing.assert_close(dist_logits, ref_logits, atol=1e-4, rtol=1e-4)
-    finally:
-        comms_manager.destroy()
 
 
 # ---------------------------------------------------------------------------
-# Test cases
+# Test suite
 # ---------------------------------------------------------------------------
 
 
 class TestCommsManager(TestCasePlus):
     def test_find_coalescable_moe_blocks_skips_nonlinear(self):
-        class LinearMoE(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.gate = nn.Linear(8, 2)
-                self.experts = nn.Module()
-                self.experts._is_hooked = True
-                self.shared_experts = nn.Module()
-                self.shared_experts.down_proj = nn.Linear(8, 8)
-                self.shared_experts.down_proj._is_hooked = True
+        """Only MoE blocks without post-combine non-linearities (e.g. `post_mlp_layernorm`) are coalesced."""
+        linear_moe, nonlinear_moe = nn.Module(), nn.Module()
+        for moe in (linear_moe, nonlinear_moe):
+            moe.gate = nn.Linear(8, 2)
+            moe.experts = nn.Module()
+            moe.experts._is_hooked = True
+            moe.shared_experts = nn.Module()
+            moe.shared_experts.down_proj = nn.Linear(8, 8)
+            moe.shared_experts.down_proj._is_hooked = True
+        nonlinear_moe.post_mlp_layernorm = nn.RMSNorm(8)
 
-        class NonLinearMoE(LinearMoE):
-            def __init__(self):
-                super().__init__()
-                self.post_mlp_layernorm = nn.RMSNorm(8)
-
-        class Root(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear_moe = LinearMoE()
-                self.nonlinear_moe = NonLinearMoE()
-
-        root = Root()
-        found = _find_coalescable_moe_blocks(root)
-        self.assertEqual(found, [root.linear_moe])
+        root = nn.ModuleDict({"linear": linear_moe, "nonlinear": nonlinear_moe})
+        self.assertEqual(_find_coalescable_moe_blocks(root), [linear_moe])
 
     def test_collectives_train_and_inference(self):
-        run_distributed(world_size=2, backend="gloo")(_test_collectives_train_and_inference_impl)()
+        """Baseline all_reduce, all_reduce_backward, all_to_all, and all_gather match single-rank math."""
+        run_distributed(world_size=2, backend="gloo")(_collectives_train_and_inference)()
 
     def test_compile_fullgraph_train_and_inference(self):
-        run_distributed(world_size=2, backend="gloo")(_test_compile_fullgraph_train_and_inference_impl)()
-
-    def test_eager_moe_coalescing_with_bias_and_gate(self):
-        run_distributed(world_size=2, backend="gloo")(_test_eager_moe_coalescing_with_bias_and_gate_impl)()
+        """Forward and backward collectives trace through `torch.compile(fullgraph=True)` with zero graph breaks."""
+        run_distributed(world_size=2, backend="gloo")(_compile_fullgraph)()
 
     def test_overrides_and_teardown(self):
-        run_distributed(world_size=2, backend="gloo")(_test_overrides_and_teardown_impl)()
+        """Registered overrides intercept eligible calls, return `None` to fall back, and clean up on `destroy()`."""
+        run_distributed(world_size=2, backend="gloo")(_overrides_and_teardown)()
 
-    def test_reduce_once_under_torch_compile_fullgraph(self):
-        run_distributed(world_size=2, backend="gloo")(_test_reduce_once_under_torch_compile_fullgraph_impl)()
+    def test_moe_coalescing_with_bias_and_gate(self):
+        """`reduce_once` collapses TP + EP sibling all-reduces to 1 while preserving rank-0 bias and sigmoid gating."""
+        run_distributed(world_size=2, backend="gloo")(_moe_coalescing_with_bias_and_gate)()
+
+    def test_reduce_once_under_compile(self):
+        """Dynamo traces `reduce_once` directly and emits a single `_c10d_functional.all_reduce` node."""
+        run_distributed(world_size=2, backend="gloo")(_reduce_once_under_compile)()
 
     @require_torch_multi_gpu
-    def test_symm_mem_override_and_cuda_graph(self):
-        run_distributed(world_size=2, backend="nccl")(_test_symm_mem_override_and_cuda_graph_impl)()
+    def test_symm_mem_and_cuda_graph(self):
+        """`SymmMemAllReduce` handles small inference tensors, falls back on large/training, captures in CUDA graphs, and compiles."""
+        run_distributed(world_size=2, backend="nccl")(_symm_mem_and_cuda_graph)()
 
     @require_torch_multi_gpu
-    def test_end_to_end_deepseek_v2_tp_ep_coalescing(self):
+    def test_deepseek_v2_end_to_end(self):
+        """`from_pretrained(tp_size=2, ep_size=2)` auto-coalesces MoE layers (6 -> 4 ARs) with exact logits."""
         cfg = DeepseekV2Config(
             vocab_size=64,
             hidden_size=32,
@@ -437,7 +377,6 @@ class TestCommsManager(TestCasePlus):
             q_lora_rank=None,
         )
         torch.manual_seed(42)
-        model = DeepseekV2ForCausalLM(cfg)
         with tempfile.TemporaryDirectory() as tmpdir:
-            model.save_pretrained(tmpdir)
-            run_distributed(world_size=2, backend="nccl")(_test_end_to_end_deepseek_v2_tp_ep_coalescing_impl)(tmpdir)
+            DeepseekV2ForCausalLM(cfg).save_pretrained(tmpdir)
+            run_distributed(world_size=2, backend="nccl")(_deepseek_v2_end_to_end)(tmpdir)

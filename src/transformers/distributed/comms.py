@@ -55,10 +55,15 @@ if is_torch_distributed_available():
 
         @staticmethod
         def forward(ctx, tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-            if not isinstance(group_name, str):
-                group_name = group_name.group_name
-            out = torch.ops._c10d_functional.all_reduce(tensor, "sum", group_name)
-            return torch.ops._c10d_functional.wait_tensor(out)
+            if torch.compiler.is_compiling():
+                name = group_name if isinstance(group_name, str) else group_name.group_name
+                out = torch.ops._c10d_functional.all_reduce(tensor, "sum", name)
+                return torch.ops._c10d_functional.wait_tensor(out)
+            group = (
+                dist.distributed_c10d._resolve_process_group(group_name) if isinstance(group_name, str) else group_name
+            )
+            dist.all_reduce(tensor, group=group)
+            return tensor
 
         @staticmethod
         def backward(ctx, grad: torch.Tensor):
@@ -74,8 +79,12 @@ if is_torch_distributed_available():
 
         @staticmethod
         def backward(ctx, grad: torch.Tensor):
-            out = torch.ops._c10d_functional.all_reduce(grad.contiguous(), "sum", ctx.group_name)
-            return torch.ops._c10d_functional.wait_tensor(out), None
+            grad = grad.contiguous()
+            if torch.compiler.is_compiling():
+                out = torch.ops._c10d_functional.all_reduce(grad, "sum", ctx.group_name)
+                return torch.ops._c10d_functional.wait_tensor(out), None
+            dist.all_reduce(grad, group=dist.distributed_c10d._resolve_process_group(ctx.group_name))
+            return grad, None
 
     class _WaitTensor(torch.autograd.Function):
         """Wait on an async functional collective while preserving autograd on PyTorch < 2.11."""

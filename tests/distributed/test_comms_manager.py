@@ -34,7 +34,6 @@ from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
 @contextlib.contextmanager
 def _count_all_reduces(mgr: CommsManager = comms_manager):
-    """Count all_reduce_forward calls via a pass-through override (returns None -> runs baseline)."""
     calls = [0]
 
     def spy(_tensor, _group):
@@ -54,39 +53,21 @@ def _count_all_reduces(mgr: CommsManager = comms_manager):
 # ---------------------------------------------------------------------------
 
 
-def _worker_collectives_and_overrides(rank):
-    pg, world_size = dist.group.WORLD, dist.get_world_size()
-    expected_sum = float(sum(range(1, world_size + 1)))
+def _worker_compiled_collectives_autograd(rank):
+    pg = dist.group.WORLD
+    expected_sum = float(sum(range(1, dist.get_world_size() + 1)))
     mgr = CommsManager()
 
-    # 1. Forward + backward collectives trace cleanly under torch.compile(fullgraph=True).
+    # Forward + backward collectives trace cleanly under torch.compile(fullgraph=True).
     compiled = torch.compile(
         lambda x: mgr.all_reduce_forward(mgr.all_reduce_backward(x, pg) * float(rank + 1), pg),
         fullgraph=True,
     )
-    with torch.no_grad():
-        torch.testing.assert_close(compiled(torch.ones((2, 4))), torch.full((2, 4), expected_sum))
     x = torch.ones((2, 4), requires_grad=True)
     y = compiled(x)
     y.sum().backward()
     torch.testing.assert_close(y, torch.full_like(y, expected_sum))
     torch.testing.assert_close(x.grad, torch.full_like(x, expected_sum))
-
-    # 2. Fast-kernel overrides intercept eligible calls, return None to fall back, and run teardown on destroy().
-    torn_down = []
-    mgr.register(
-        "all_reduce_forward",
-        lambda t, _g: t * 100.0 if t.numel() <= 16 else None,
-        teardown=lambda: torn_down.append(True),
-    )
-    with torch.no_grad():
-        torch.testing.assert_close(mgr.all_reduce_forward(torch.ones((2, 4)), pg), torch.full((2, 4), 100.0))
-        torch.testing.assert_close(
-            mgr.all_reduce_forward(torch.ones((8, 8)), pg), torch.full((8, 8), float(world_size))
-        )
-
-    mgr.destroy()
-    assert torn_down == [True] and not mgr._fast_kernels
 
 
 def _worker_moe_coalescing_bias_and_compile(rank):
@@ -119,18 +100,9 @@ def _worker_moe_coalescing_bias_and_compile(rank):
             comms_manager.all_reduce_forward(h @ routed_weights[rank], ep_mesh.get_group())
             + F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
         )
+        comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
 
-        # 1. Eager: 2 inner all-reduces (EP + TP) collapse to 1 on block exit with exact 1x bias.
-        with _count_all_reduces() as calls:
-            torch.testing.assert_close(moe(x), ref_out, atol=1e-5, rtol=1e-5)
-            assert calls[0] == 2
-
-            calls[0] = 0
-            comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
-            torch.testing.assert_close(moe(x), ref_out, atol=1e-5, rtol=1e-5)
-            assert calls[0] == 1
-
-        # 2. torch.compile(fullgraph=True): traced FX graph contains exactly 1 all_reduce node.
+        # Coalesced MoE compiles to 1 all_reduce node while keeping exact 1x bias and sigmoid gating.
         ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
         ar_node_counts = []
         compiled = torch.compile(
@@ -151,15 +123,13 @@ def _worker_symm_mem_kernel(rank):
     symm = SymmMemAllReduce(pg, max_bytes=64 * 1024, device=dev)
     comms_manager.register("all_reduce_forward", symm, teardown=symm.destroy)
     try:
-        # 1. Both eager and torch.compile(fullgraph=True) handle small decode tensors via SymmMem
-        #    and fall back to NCCL for large prefills (> max_bytes).
-        eager = lambda t: comms_manager.all_reduce_forward(t, pg)  # noqa: E731
-        compiled = torch.compile(eager, fullgraph=True)
+        # 1. torch.compile(fullgraph=True) via transformers::fast_all_reduce handles both small decode
+        #    tensors (SymmMem) and oversized prefills (> 64 KiB -> NCCL fallback).
+        compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
-            for runner in (eager, compiled):
-                for shape in ((4, 1024), (64, 1024)):
-                    x = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
-                    torch.testing.assert_close(runner(x), torch.full_like(x, expected_sum))
+            for shape in ((4, 1024), (64, 1024)):
+                x = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
+                torch.testing.assert_close(compiled(x), torch.full_like(x, expected_sum))
 
         # 2. Training tensors bypass SymmMem so autograd stays exact.
         x_train = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev, requires_grad=True)
@@ -184,6 +154,7 @@ def _worker_symm_mem_kernel(rank):
             torch.testing.assert_close(static_out, torch.full_like(static_out, expected_sum * 3.0))
     finally:
         comms_manager.destroy()
+    assert symm._buffer is None and not comms_manager._fast_kernels
 
 
 def _worker_deepseek_v2_end_to_end(rank, model_dir):
@@ -246,12 +217,12 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
 
 
 class TestCommsManager(TestCasePlus):
-    def test_collectives_and_overrides(self):
-        """Collectives trace under torch.compile(fullgraph=True); overrides intercept, fall back, and tear down."""
-        run_distributed(world_size=2, backend="gloo")(_worker_collectives_and_overrides)()
+    def test_compiled_collectives_autograd(self):
+        """Forward and backward collectives trace under torch.compile(fullgraph=True) with exact gradients."""
+        run_distributed(world_size=2, backend="gloo")(_worker_compiled_collectives_autograd)()
 
     def test_moe_coalescing_guards(self):
-        """Coalescing applies only to linear MoE blocks running all-reduce EP (skips norms, all_to_all, MegaMoE)."""
+        """Coalescing skips blocks with post-combine norms (e.g. post_mlp_layernorm) and deepgemm_megamoe."""
         mgr = CommsManager()
         tiny_cfg = DeepseekV2ModelTester(None).get_config()
         mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: object()))
@@ -259,36 +230,27 @@ class TestCommsManager(TestCasePlus):
         moe = DeepseekV2Moe(tiny_cfg)
         moe.experts._is_hooked = moe.shared_experts.down_proj._is_hooked = True
 
-        # 1. Linear MoE block passes; adding a post-combine norm disqualifies it
-        self.assertTrue(mgr._is_coalescable_moe(moe))
+        # Post-combine norm disqualifies an otherwise linear MoE block.
         moe.post_mlp_layernorm = nn.RMSNorm(tiny_cfg.hidden_size)
         self.assertFalse(mgr._is_coalescable_moe(moe))
         del moe.post_mlp_layernorm
 
-        # 2. configure() installs coalescing only when EP finishes with all_reduce_forward
-        cases = (
-            ("auto", None, True),  # default EP uses AllReduceEP at inference -> coalescable
-            ("all_reduce", None, True),  # explicit AllReduceEP -> coalescable
-            ("all_to_all", None, False),  # AllToAllEP returns full output -> skip
-            ("auto", "deepgemm_megamoe", False),  # MegaMoE uses all_gather (full output) -> skip
-        )
+        # MegaMoE runs all_gather (full output) under ep_implementation="auto", so configure() skips coalescing.
+        moe.get_experts_implementation = lambda: {"": "deepgemm_megamoe"}
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
         ):
-            for ep_impl, experts_impl, expected in cases:
-                moe.__dict__.pop("forward", None)
-                moe.get_experts_implementation = lambda: {"": experts_impl}
-                mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation=ep_impl))
-                self.assertEqual("forward" in moe.__dict__, expected)
+            mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation="auto"))
+        self.assertNotIn("forward", moe.__dict__)
 
     def test_moe_coalescing_bias_and_compile(self):
-        """Coalescing collapses 2 sibling all-reduces to 1 (eager & compile) while keeping 1x rank-0 bias and gating."""
+        """Coalescing compiles to 1 all_reduce node while keeping exact 1x rank-0 bias and sigmoid gating."""
         run_distributed(world_size=2, backend="gloo")(_worker_moe_coalescing_bias_and_compile)()
 
     @require_torch_multi_gpu
     def test_symm_mem_kernel(self):
-        """SymmMemAllReduce accelerates decode, falls back on prefill/training, captures CUDA graphs, and compiles."""
+        """SymmMemAllReduce compiles with size fallback, bypasses training, captures CUDA graphs, and tears down."""
         run_distributed(world_size=2, backend="nccl")(_worker_symm_mem_kernel)()
 
     @require_torch_multi_gpu

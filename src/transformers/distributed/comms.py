@@ -170,6 +170,7 @@ class CommsManager:
             getattr(shared, "down_proj", None), "_is_hooked", False
         )
         has_no_outer_hook = not getattr(module, "_is_hooked", False) and not getattr(shared, "_is_hooked", False)
+        # Under ep_implementation="auto", MegaMoE runs all_gather (returning full outputs), not all_reduce.
         is_megamoe = getattr(getattr(experts, "config", None), "_experts_implementation", None) == "deepgemm_megamoe"
         return is_linear_moe and is_both_sharded and has_no_outer_hook and not is_megamoe
 

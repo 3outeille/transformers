@@ -27,7 +27,7 @@ from tests.models.deepseek_v2.test_modeling_deepseek_v2 import DeepseekV2ModelTe
 from transformers import DeepseekV2ForCausalLM
 from transformers.distributed import DistributedConfig
 from transformers.distributed.comms import CommsManager, SymmMemAllReduce, comms_manager
-from transformers.distributed.tensor_parallel import RowwiseParallel
+from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
@@ -78,27 +78,27 @@ def _worker_moe_coalescing_bias_and_compile(rank):
 
     torch.manual_seed(0)
     x = torch.randn(3, hidden)
-    down_proj = nn.Linear(hidden, hidden, bias=True)
-    gate = nn.Linear(hidden, 1, bias=False)
-    routed_weights = [torch.randn(hidden, hidden) for _ in range(world_size)]
+    moe = nn.Module()
+    moe.gate = nn.Linear(hidden, 1, bias=False)
+    moe.experts = nn.Module()
+    moe.experts._is_hooked = True
+    moe.shared_experts = nn.Module()
+    moe.shared_experts.down_proj = nn.Linear(hidden, hidden, bias=True)
 
     with torch.no_grad():
-        # Single-GPU reference before sharding down_proj in place with RowwiseParallel (rank-0 bias).
-        ref_out = sum(x @ w for w in routed_weights) + F.sigmoid(gate(x)) * down_proj(x)
+        # Reference output before sharding shared_experts.down_proj in place with RowwiseParallel (rank-0 bias).
+        routed_sum = float(sum(range(1, world_size + 1)))
+        ref_out = routed_sum + F.sigmoid(moe.gate(x)) * moe.shared_experts.down_proj(x)
 
-        rowwise = RowwiseParallel()
-        rowwise.shard_param(down_proj, "weight", tp_mesh)
-        rowwise.shard_param(down_proj, "bias", tp_mesh)
-        rowwise.install_forward(down_proj, tp_mesh)
-        down_proj._is_hooked = True
-
-        moe = nn.Module()
-        moe.gate, moe.experts, moe.shared_experts = gate, nn.Module(), nn.Module()
-        moe.experts._is_hooked = True
-        moe.shared_experts.down_proj = down_proj
+        tp_plan = {
+            "shared_experts.down_proj": "rowwise",
+            "shared_experts.down_proj.weight": "rowwise",
+            "shared_experts.down_proj.bias": "rowwise",
+        }
+        apply_tensor_parallelism(moe, tp_mesh, tp_plan)
         moe.forward = lambda h: (
-            comms_manager.all_reduce_forward(h @ routed_weights[rank], ep_mesh.get_group())
-            + F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
+            comms_manager.all_reduce_forward(torch.full_like(h, float(rank + 1)), ep_mesh.get_group())
+            + F.sigmoid(moe.gate(h)) * moe.shared_experts.down_proj(h[:, rank * chunk : (rank + 1) * chunk])
         )
         comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
 
@@ -119,31 +119,32 @@ def _worker_symm_mem_kernel(rank):
     pg, dev = dist.group.WORLD, torch.device(f"cuda:{rank}")
     expected_sum = float(sum(range(1, dist.get_world_size() + 1)))
 
+    def make_tensor(shape, **kwargs):
+        return torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev, **kwargs)
+
     comms_manager.destroy()
     symm = SymmMemAllReduce(pg, max_bytes=64 * 1024, device=dev)
     comms_manager.register("all_reduce_forward", symm, teardown=symm.destroy)
     try:
-        # 1. torch.compile(fullgraph=True) via transformers::fast_all_reduce handles both small decode
-        #    tensors (SymmMem) and oversized prefills (> 64 KiB -> NCCL fallback).
+        # 1. torch.compile(fullgraph=True) via transformers::fast_all_reduce (small -> SymmMem, > 64 KiB -> NCCL).
         compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
             for shape in ((4, 1024), (64, 1024)):
-                x = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
+                x = make_tensor(shape)
                 torch.testing.assert_close(compiled(x), torch.full_like(x, expected_sum))
 
         # 2. Training tensors bypass SymmMem so autograd stays exact.
-        x_train = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev, requires_grad=True)
+        x_train = make_tensor((4, 1024), requires_grad=True)
         y_train = comms_manager.all_reduce_forward(x_train, pg)
         y_train.sum().backward()
         torch.testing.assert_close(y_train, torch.full_like(y_train, expected_sum))
         torch.testing.assert_close(x_train.grad, torch.ones_like(x_train))
 
         # 3. SymmMem captures and replays cleanly inside a CUDA graph.
-        static_in = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
+        static_in = make_tensor((4, 1024))
         static_out = torch.empty_like(static_in)
         with torch.no_grad():
-            for _ in range(3):
-                static_out.copy_(comms_manager.all_reduce_forward(static_in, pg))
+            static_out.copy_(comms_manager.all_reduce_forward(static_in, pg))
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -162,6 +163,12 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
     world_size, dev = dist.get_world_size(), torch.device(f"cuda:{rank}")
     input_ids = torch.arange(8, device=dev).unsqueeze(0)
 
+    def load(dtype=torch.float32, **dist_kwargs):
+        cfg = DistributedConfig(tp_size=world_size, ep_size=world_size, **dist_kwargs)
+        return DeepseekV2ForCausalLM.from_pretrained(
+            model_dir, distributed_config=cfg, dtype=dtype, attn_implementation="eager"
+        )
+
     with torch.no_grad():
         ref_model = DeepseekV2ForCausalLM.from_pretrained(
             model_dir, dtype=torch.float32, attn_implementation="eager"
@@ -169,46 +176,26 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
         ref_fp32 = ref_model(input_ids).logits
         ref_bf16 = ref_model.to(torch.bfloat16)(input_ids).logits
 
-    # 1. Default TP=EP=2: MoE coalescing reduces 2 layers from 6 -> 4 all-reduces with exact logits.
-    with _count_all_reduces() as calls:
-        model = DeepseekV2ForCausalLM.from_pretrained(
-            model_dir,
-            distributed_config=DistributedConfig(tp_size=world_size, ep_size=world_size),
-            dtype=torch.float32,
-            attn_implementation="eager",
-        )
-        assert all(layer.mlp.forward.__name__ == "wrapped_forward" for layer in model.model.layers)
-        with torch.no_grad():
+        # 1. Default TP=EP=2: MoE coalescing reduces 2 layers from 6 -> 4 all-reduces with exact logits.
+        with _count_all_reduces() as calls:
+            model = load()
+            assert all(layer.mlp.forward.__name__ == "wrapped_forward" for layer in model.model.layers)
             torch.testing.assert_close(model(input_ids).logits, ref_fp32, atol=1e-4, rtol=1e-4)
-        assert calls[0] == 4
+            assert calls[0] == 4
 
-    # 2. ep_implementation="all_to_all": routed output is already full, so coalescing is skipped.
-    model = DeepseekV2ForCausalLM.from_pretrained(
-        model_dir,
-        distributed_config=DistributedConfig(tp_size=world_size, ep_size=world_size, ep_implementation="all_to_all"),
-        dtype=torch.float32,
-        attn_implementation="eager",
-    )
-    assert all(layer.mlp.forward.__name__ != "wrapped_forward" for layer in model.model.layers)
-    with torch.no_grad():
+        # 2. ep_implementation="all_to_all": routed output is already full, so coalescing is skipped.
+        model = load(ep_implementation="all_to_all")
+        assert all(layer.mlp.forward.__name__ != "wrapped_forward" for layer in model.model.layers)
         torch.testing.assert_close(model(input_ids).logits, ref_fp32, atol=1e-4, rtol=1e-4)
 
-    # 3. tp_all_reduce_implementation="symm_mem": configure() wires SymmMemAllReduce automatically.
-    comms_manager.destroy()
-    try:
-        model = DeepseekV2ForCausalLM.from_pretrained(
-            model_dir,
-            distributed_config=DistributedConfig(
-                tp_size=world_size, ep_size=world_size, tp_all_reduce_implementation="symm_mem"
-            ),
-            dtype=torch.bfloat16,
-            attn_implementation="eager",
-        )
-        assert any(isinstance(fn, SymmMemAllReduce) for fn in comms_manager._fast_kernels["all_reduce_forward"])
-        with torch.no_grad():
-            torch.testing.assert_close(model(input_ids).logits, ref_bf16, atol=5e-2, rtol=5e-2)
-    finally:
+        # 3. tp_all_reduce_implementation="symm_mem": configure() wires SymmMemAllReduce automatically.
         comms_manager.destroy()
+        try:
+            model = load(dtype=torch.bfloat16, tp_all_reduce_implementation="symm_mem")
+            assert any(isinstance(fn, SymmMemAllReduce) for fn in comms_manager._fast_kernels["all_reduce_forward"])
+            torch.testing.assert_close(model(input_ids).logits, ref_bf16, atol=5e-2, rtol=5e-2)
+        finally:
+            comms_manager.destroy()
 
 
 # ---------------------------------------------------------------------------

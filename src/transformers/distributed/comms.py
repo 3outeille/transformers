@@ -19,9 +19,12 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from ..utils import is_torch_greater_or_equal
+from ..utils import is_torch_greater_or_equal, logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import is_torch_available, is_torch_distributed_available
+
+
+logger = logging.get_logger(__name__)
 
 
 if TYPE_CHECKING:
@@ -121,6 +124,40 @@ class CommsManager:
         self._teardowns.clear()
         self._deferred_groups.clear()
 
+    def _configure_tp_all_reduce(self, model: nn.Module, tp_group, implementation: str) -> None:
+        """Register the inference all-reduce fast kernel selected by tp_all_reduce_implementation.
+
+        Only inference kernels are wired here: the nccl baseline needs nothing, CPU-only runs and the symm_mem or
+        custom kernels all fall back to torch.distributed when they do not apply. With "auto", the kernels registered
+        in ALL_REDUCE_KERNELS are tried in registration order and the first one that instantiates wins.
+        """
+        if implementation == "nccl" or not torch.cuda.is_available():
+            return
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        text_config = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+        hidden_size = getattr(text_config, "hidden_size", None)
+        dtype = getattr(model, "dtype", None) or torch.bfloat16
+
+        if implementation != "auto":
+            if implementation not in ALL_REDUCE_KERNELS:
+                raise ValueError(
+                    f"Unknown tp_all_reduce_implementation {implementation!r}; "
+                    f"available: {sorted({'auto', 'nccl'} | set(ALL_REDUCE_KERNELS))}."
+                )
+            kernel = ALL_REDUCE_KERNELS[implementation](tp_group, hidden_size=hidden_size, dtype=dtype, device=device)
+            self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
+            return
+
+        for name in ALL_REDUCE_KERNELS:
+            try:
+                kernel = ALL_REDUCE_KERNELS[name](tp_group, hidden_size=hidden_size, dtype=dtype, device=device)
+            except Exception as exc:
+                logger.debug(f"{name} unavailable under tp_all_reduce_implementation auto: {exc}")
+                continue
+            self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
+            return
+
     def configure(
         self,
         model: nn.Module,
@@ -131,11 +168,16 @@ class CommsManager:
         if not is_torch_distributed_available() or not dist.is_initialized():
             return
 
-        if distributed_config.tp_size > 1 and distributed_config.ep_size > 1:
+        if distributed_config.tp_size > 1:
             tp_group = mesh_manager.get_mesh("tp").get_group()
-            ep_group = mesh_manager.get_mesh("ep").get_group()
-            if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
-                self._install_moe_coalescing(model, tp_group, ep_group)
+            if distributed_config.ep_size > 1:
+                ep_group = mesh_manager.get_mesh("ep").get_group()
+                if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
+                    self._install_moe_coalescing(model, tp_group, ep_group)
+
+            self._configure_tp_all_reduce(
+                model, tp_group, getattr(distributed_config, "tp_all_reduce_implementation", "nccl")
+            )
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
         """True when module linearly sums EP-sharded experts and TP-sharded shared_experts.

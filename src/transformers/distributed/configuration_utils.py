@@ -81,6 +81,15 @@ class DistributedConfig:
               Loading with `experts_implementation="deepgemm_megamoe"` selects it.
             - `"auto"` runs `"all_reduce"` at inference when the EP group shares one batch, and `"all_to_all"`
               otherwise.
+        tp_all_reduce_implementation (`str`, *optional*, defaults to `"nccl"`):
+            Fast-path inference all-reduce kernel registered on `comms_manager` when `tp_size > 1`:
+
+            - `"nccl"` keeps the default `torch.distributed` baseline, with no extra workspace memory (default).
+            - `"symm_mem"` uses PyTorch symmetric memory (`SymmMemAllReduce`) over NVLink.
+            - `"auto"` tries the kernels registered in `ALL_REDUCE_KERNELS` in registration order and falls back to
+              `"nccl"` when none can be instantiated.
+            - Any other name must be registered in `ALL_REDUCE_KERNELS` (via `ALL_REDUCE_KERNELS.register(name, cls)`)
+              and is used as a custom kernel.
     """
 
     tp_size: int | None = None
@@ -96,6 +105,7 @@ class DistributedConfig:
     ep_size: int | None = None
     ep_plan: dict[str, str] | None = None
     ep_implementation: str = "auto"
+    tp_all_reduce_implementation: str = "nccl"
 
     @property
     def efsdp_size(self) -> int:
@@ -177,6 +187,16 @@ class DistributedConfig:
             raise ValueError("`ep_plan` must be a dictionary or None.")
         if self.fsdp_plan is not None and not isinstance(self.fsdp_plan, dict):
             raise ValueError("`fsdp_plan` must be a dictionary or None.")
+
+        # Imported lazily: `comms` pulls in torch-dependent machinery and imports `DistributedConfig` itself.
+        from .comms import ALL_REDUCE_KERNELS
+
+        available_tp_all_reduce_implementations = {"auto", "nccl"} | set(ALL_REDUCE_KERNELS)
+        if self.tp_all_reduce_implementation not in available_tp_all_reduce_implementations:
+            raise ValueError(
+                f"Unknown `tp_all_reduce_implementation` {self.tp_all_reduce_implementation!r}; available: "
+                f"{sorted(available_tp_all_reduce_implementations)}."
+            )
 
         if self.ep_size > 1:
             if self.ep_size % self.tp_size:

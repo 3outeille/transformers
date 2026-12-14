@@ -349,6 +349,37 @@ def _deepseek_v2_all_to_all_skips_coalescing(rank, model_dir):
     assert all(layer.mlp.forward.__name__ != "wrapped_forward" for layer in model_dist.model.layers)
 
 
+def _distributed_config_symm_mem_e2e(rank, model_dir):
+    torch.cuda.set_device(rank)
+    world_size = dist.get_world_size()
+
+    comms_manager.destroy()
+    try:
+        model_dist = DeepseekV2ForCausalLM.from_pretrained(
+            model_dir,
+            distributed_config=DistributedConfig(
+                tp_size=world_size,
+                ep_size=world_size,
+                tp_all_reduce_implementation="symm_mem",
+            ),
+            dtype=torch.bfloat16,
+            attn_implementation="eager",
+        )
+        model_ref = DeepseekV2ForCausalLM.from_pretrained(
+            model_dir, dtype=torch.bfloat16, attn_implementation="eager"
+        ).to(model_dist.device)
+
+        assert any(isinstance(fn, SymmMemAllReduce) for fn in comms_manager._fast_kernels["all_reduce_forward"])
+
+        input_ids = torch.arange(8, device=model_dist.device).unsqueeze(0)
+        with torch.no_grad():
+            dist_logits = model_dist(input_ids).logits
+            ref_logits = model_ref(input_ids).logits
+        torch.testing.assert_close(dist_logits, ref_logits, atol=5e-2, rtol=5e-2)
+    finally:
+        comms_manager.destroy()
+
+
 # ---------------------------------------------------------------------------
 # Test suite
 # ---------------------------------------------------------------------------
@@ -510,3 +541,34 @@ class TestCommsManager(TestCasePlus):
         with tempfile.TemporaryDirectory() as tmpdir:
             DeepseekV2ForCausalLM(cfg).save_pretrained(tmpdir)
             run_distributed(world_size=2, backend="nccl")(_deepseek_v2_all_to_all_skips_coalescing)(tmpdir)
+
+    def test_distributed_config_validates_tp_all_reduce_implementation(self):
+        """Invalid `tp_all_reduce_implementation` is rejected eagerly."""
+        with self.assertRaises(ValueError):
+            DistributedConfig(tp_size=2, tp_all_reduce_implementation="invalid")
+
+    @require_torch_multi_gpu
+    def test_distributed_config_symm_mem_auto_registration(self):
+        """`DistributedConfig(tp_all_reduce_implementation="symm_mem")` wires `SymmMemAllReduce` in `configure()`."""
+        cfg = DeepseekV2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            first_k_dense_replace=0,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            kv_lora_rank=8,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=4,
+            v_head_dim=8,
+            q_lora_rank=None,
+        )
+        torch.manual_seed(42)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            DeepseekV2ForCausalLM(cfg).to(torch.bfloat16).save_pretrained(tmpdir)
+            run_distributed(world_size=2, backend="nccl")(_distributed_config_symm_mem_e2e)(tmpdir)

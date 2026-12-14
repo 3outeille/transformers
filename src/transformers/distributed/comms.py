@@ -148,7 +148,15 @@ class CommsManager:
                 self._install_moe_coalescing(model, tp_group, defer_groups=(tp_group, ep_group))
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
-        """True when `module` linearly sums EP-sharded `experts` and TP-sharded `shared_experts`."""
+        """True when `module` linearly sums EP-sharded `experts` and TP-sharded `shared_experts`.
+
+        Each check guards against a silent wrong-output bug:
+        - `is_linear_moe`: requires no post-combine non-linearity inside the block (e.g. `AXK1MoE.post_mlp_layernorm`).
+        - `is_both_sharded`: both branches must output partial sums; models with replicated `shared_experts` (e.g.
+          `deepseek_v4`, `afmoe`) would otherwise be scaled by `world_size`.
+        - `has_no_outer_hook`: skips blocks or `shared_experts` containers that already have their own parallel style
+          (e.g. `inkling` hooking `shared_experts` directly, or a custom `tp_plan` on `mlp`).
+        """
         children = module._modules
         experts = children.get("experts")
         shared = children.get("shared_experts") or children.get("shared_expert")

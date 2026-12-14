@@ -105,24 +105,6 @@ def _reduce_output(output, reduce_fn: Callable[[torch.Tensor], torch.Tensor]):
     return output
 
 
-def _find_coalescable_moe_blocks(model: nn.Module) -> list[nn.Module]:
-    """Find MoE blocks with both EP routed experts and TP rowwise shared experts and no non-linear post-op."""
-    blocks = []
-    for module in model.modules():
-        children = dict(module.named_children())
-        if not children or not children.keys() <= _COALESCABLE_MOE_CHILDREN:
-            continue
-        experts = children.get("experts")
-        shared = children.get("shared_experts") or children.get("shared_expert")
-        if experts is None or shared is None or not getattr(experts, "_is_hooked", False):
-            continue
-        down_proj = getattr(shared, "down_proj", None)
-        if down_proj is None or not getattr(down_proj, "_is_hooked", False) or getattr(shared, "_is_hooked", False):
-            continue
-        blocks.append(module)
-    return blocks
-
-
 # ---------------------------------------------------------------------------
 # 2. CommsManager — one owner for dispatch, coalescing, and fast-path kernels
 # ---------------------------------------------------------------------------
@@ -170,8 +152,22 @@ class CommsManager:
             tp_group = mesh_manager.get_mesh("tp").get_group()
             ep_group = mesh_manager.get_mesh("ep").get_group()
             if self._ranks_of(tp_group) == self._ranks_of(ep_group):
-                for moe_block in _find_coalescable_moe_blocks(model):
-                    self.reduce_once(moe_block, tp_group, only_when=lambda: not torch.is_grad_enabled())
+                self._install_moe_coalescing(model, tp_group)
+
+    def _install_moe_coalescing(self, model: nn.Module, group) -> None:
+        """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded."""
+        for module in model.modules():
+            children = dict(module.named_children())
+            experts = children.get("experts")
+            shared = children.get("shared_experts") or children.get("shared_expert")
+            if (
+                children
+                and children.keys() <= _COALESCABLE_MOE_CHILDREN  # no post-combine norm, e.g. post_mlp_layernorm
+                and getattr(experts, "_is_hooked", False)  # routed experts all-reduce on EP
+                and getattr(getattr(shared, "down_proj", None), "_is_hooked", False)  # shared MLP all-reduces on TP
+                and not getattr(shared, "_is_hooked", False)  # shared container has no separate parallel style
+            ):
+                self.reduce_once(module, group, only_when=lambda: not torch.is_grad_enabled())
 
     def _ranks_of(self, group) -> frozenset[int]:
         name = getattr(group, "group_name", None)

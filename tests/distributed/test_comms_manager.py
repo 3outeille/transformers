@@ -26,7 +26,6 @@ from transformers.distributed import DistributedConfig
 from transformers.distributed.comms import (
     CommsManager,
     SymmMemAllReduce,
-    _find_coalescable_moe_blocks,
     comms_manager,
 )
 from transformers.distributed.tensor_parallel import RowwiseParallel
@@ -328,7 +327,9 @@ class TestCommsManager(TestCasePlus):
         nonlinear_moe.post_mlp_layernorm = nn.RMSNorm(8)
 
         root = nn.ModuleDict({"linear": linear_moe, "nonlinear": nonlinear_moe})
-        self.assertEqual(_find_coalescable_moe_blocks(root), [linear_moe])
+        CommsManager()._install_moe_coalescing(root, object())
+        self.assertTrue(getattr(linear_moe, "_comms_reduce_once_installed", False))
+        self.assertFalse(getattr(nonlinear_moe, "_comms_reduce_once_installed", False))
 
     def test_collectives_train_and_inference(self):
         """Baseline all_reduce, all_reduce_backward, all_to_all, and all_gather match single-rank math."""

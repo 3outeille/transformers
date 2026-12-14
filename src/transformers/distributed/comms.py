@@ -92,7 +92,121 @@ if is_torch_distributed_available():
 
 
 # ---------------------------------------------------------------------------
-# 2. CommsManager — one owner for dispatch, coalescing, and fast-path kernels
+# 2. Fast-path inference all-reduce kernels & registry
+# ---------------------------------------------------------------------------
+
+_SYMM_MEM_DTYPES = (torch.bfloat16, torch.float16, torch.float32) if is_torch_available() else ()
+
+
+class SymmMemAllReduce:
+    """Fast-path inference all-reduce over NVLink (NVLS multicast when available, else two-shot P2P).
+
+    Wired by CommsManager.configure when DistributedConfig.tp_all_reduce_implementation == "symm_mem".
+    """
+
+    # Indexed by group_name so the torch.library custom op (which only accepts primitive args) can look up self.
+    _active: dict[str, SymmMemAllReduce] = {}
+
+    def __init__(
+        self,
+        group,
+        *,
+        model: nn.Module | None = None,
+        max_bytes: int | None = None,
+        device: torch.device | None = None,
+        **_kwargs,
+    ):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        self.group = group
+        self.group_name = group.group_name
+        default_max_bytes = 512 * 1024 if dist.get_world_size(group) > 4 else 2 * 1024 * 1024
+        self.max_bytes = max_bytes if max_bytes is not None else default_max_bytes
+        device = device or torch.device("cuda", torch.cuda.current_device())
+
+        if not is_torch_greater_or_equal("2.11") and hasattr(symm_mem, "enable_symm_mem_for_group"):
+            symm_mem.enable_symm_mem_for_group(self.group_name)
+        self._buffer = symm_mem.empty((self.max_bytes,), dtype=torch.uint8, device=device)
+        handle = symm_mem.rendezvous(self._buffer, self.group_name)
+        self._op = (
+            torch.ops.symm_mem.multimem_all_reduce_
+            if handle.multicast_ptr
+            else torch.ops.symm_mem.two_shot_all_reduce_
+        )
+        self._active[self.group_name] = self
+
+    def _try_run(self, tensor: torch.Tensor) -> torch.Tensor | None:
+        if self._buffer is None or not (0 < tensor.nbytes <= self.max_bytes):
+            return None
+        buf = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+        buf.copy_(tensor)
+        self._op(buf, "sum", self.group_name)
+        return buf.clone()
+
+    def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
+        if (
+            self._buffer is None
+            or torch.is_grad_enabled()
+            or not tensor.is_cuda
+            or tensor.dtype not in _SYMM_MEM_DTYPES
+            # Workspace is bound to self.group_name, so it cannot serve a different group instance.
+            or group is not self.group
+        ):
+            return None
+
+        if torch.compiler.is_compiling():
+            # Route through a custom op so Dynamo never inspects .nbytes on symbolic FakeTensors.
+            return torch.ops.transformers.symm_mem_all_reduce(tensor, self.group_name)
+
+        return self._try_run(tensor)
+
+    def destroy(self) -> None:
+        self._active.pop(self.group_name, None)
+        self._buffer = None
+
+
+if is_torch_available():
+
+    @torch.library.custom_op("transformers::symm_mem_all_reduce", mutates_args=())
+    def _symm_mem_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+        kernel = SymmMemAllReduce._active.get(group_name)
+        if kernel is not None:
+            out = kernel._try_run(tensor)
+            if out is not None:
+                return out
+        return _all_reduce_op(tensor.clone(), kernel.group if kernel is not None else group_name)
+
+    @_symm_mem_all_reduce_op.register_fake
+    def _(tensor, group_name):
+        return torch.empty_like(tensor)
+
+
+class AllReduceKernelInterface(GeneralInterface):
+    """Registry of inference all-reduce kernels selected by DistributedConfig.tp_all_reduce_implementation.
+
+    How a kernel plugs into CommsManager:
+
+        DistributedConfig(tp_all_reduce_implementation="symm_mem")
+            ──► CommsManager.configure() looks up ALL_REDUCE_KERNELS["symm_mem"](tp_group, model=model)
+            ──► comms_manager.register("all_reduce_forward", kernel, teardown=kernel.destroy)
+            ──► CommsManager.all_reduce_forward(tensor, group)
+                    ├── kernel(tensor, group) -> Tensor   (fast path)
+                    └── kernel(tensor, group) -> None     (falls back to torch.distributed)
+
+    Register custom kernels with ALL_REDUCE_KERNELS.register(name, cls). Each kernel implements
+    __init__(group, *, model=None), __call__(tensor, group) -> Tensor | None, and destroy() -> None.
+    """
+
+    _global_mapping = {
+        "symm_mem": SymmMemAllReduce,
+    }
+
+
+ALL_REDUCE_KERNELS: AllReduceKernelInterface = AllReduceKernelInterface()
+
+
+# ---------------------------------------------------------------------------
+# 3. CommsManager — one owner for dispatch, coalescing, and fast-path kernels
 # ---------------------------------------------------------------------------
 
 
@@ -100,7 +214,7 @@ class CommsManager:
     """Single owner for distributed collectives across TP, EP, eager mode, CUDA graphs, and torch.compile.
 
     - Parallel styles declare *what* to communicate (all_reduce_forward, all_reduce_backward, all_to_all, all_gather).
-    - configure() wires MoE sibling all-reduce coalescing once after model sharding.
+    - configure() wires MoE sibling all-reduce coalescing and any kernel selected by tp_all_reduce_implementation.
     - register() plugs in optional fast-path kernels (e.g. SymmMemAllReduce); returning None falls through
       cleanly to the torch.distributed baseline (_c10d_functional for training/compile, in-place dist.* eager).
     """
@@ -293,92 +407,3 @@ class CommsManager:
 
 
 comms_manager = CommsManager()
-
-
-# ---------------------------------------------------------------------------
-# 3. Built-in NVLink fast kernel: PyTorch Symmetric Memory all-reduce
-# ---------------------------------------------------------------------------
-
-_SYMM_MEM_DTYPES = (torch.bfloat16, torch.float16, torch.float32) if is_torch_available() else ()
-_ACTIVE_SYMM_MEM: dict[str, SymmMemAllReduce] = {}
-
-
-class SymmMemAllReduce:
-    """Fast-path inference all-reduce over NVLink (multicast when NVLS is available, else two-shot P2P)."""
-
-    def __init__(self, group, *, max_bytes: int | None = None, device: torch.device | None = None, **_kwargs):
-        import torch.distributed._symmetric_memory as symm_mem
-
-        self.group = group
-        self.group_name = group.group_name
-        self.max_bytes = (
-            max_bytes if max_bytes is not None else (512 * 1024 if dist.get_world_size(group) > 4 else 2 * 1024 * 1024)
-        )
-        device = device or torch.device("cuda", torch.cuda.current_device())
-
-        if not is_torch_greater_or_equal("2.11") and hasattr(symm_mem, "enable_symm_mem_for_group"):
-            symm_mem.enable_symm_mem_for_group(self.group_name)
-        self._buffer = symm_mem.empty((self.max_bytes,), dtype=torch.uint8, device=device)
-        handle = symm_mem.rendezvous(self._buffer, self.group_name)
-        self._op = (
-            torch.ops.symm_mem.multimem_all_reduce_
-            if handle.multicast_ptr
-            else torch.ops.symm_mem.two_shot_all_reduce_
-        )
-        _ACTIVE_SYMM_MEM[self.group_name] = self
-
-    def _fits(self, tensor: torch.Tensor) -> bool:
-        return self._buffer is not None and 0 < tensor.nbytes <= self.max_bytes
-
-    def _run_kernel(self, tensor: torch.Tensor) -> torch.Tensor:
-        buf = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
-        buf.copy_(tensor)
-        self._op(buf, "sum", self.group_name)
-        return buf.clone()
-
-    def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
-        if (
-            self._buffer is None
-            or torch.is_grad_enabled()
-            or not tensor.is_cuda
-            or tensor.dtype not in _SYMM_MEM_DTYPES
-            # Workspace is bound to self.group_name, so it cannot serve a different group instance.
-            or group is not self.group
-        ):
-            return None
-
-        if torch.compiler.is_compiling():
-            # Route through a custom op so Dynamo never inspects .nbytes on symbolic FakeTensors.
-            return torch.ops.transformers.symm_mem_all_reduce(tensor, self.group_name)
-
-        return self._run_kernel(tensor) if self._fits(tensor) else None
-
-    def destroy(self) -> None:
-        _ACTIVE_SYMM_MEM.pop(self.group_name, None)
-        self._buffer = None
-
-
-if is_torch_available():
-
-    @torch.library.custom_op("transformers::symm_mem_all_reduce", mutates_args=())
-    def _symm_mem_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-        kernel = _ACTIVE_SYMM_MEM.get(group_name)
-        if kernel is not None and kernel._fits(tensor):
-            return kernel._run_kernel(tensor)
-        return _all_reduce_op(tensor.clone(), kernel.group if kernel is not None else group_name)
-
-    @_symm_mem_all_reduce_op.register_fake
-    def _(tensor, group_name):
-        return torch.empty_like(tensor)
-
-
-class AllReduceKernelInterface(GeneralInterface):
-    """Registry of optional fast-path inference all-reduce kernels (register via ALL_REDUCE_KERNELS.register)."""
-
-    _global_mapping = {}
-
-
-ALL_REDUCE_KERNELS: AllReduceKernelInterface = AllReduceKernelInterface()
-
-if is_torch_distributed_available():
-    ALL_REDUCE_KERNELS.register("symm_mem", SymmMemAllReduce)

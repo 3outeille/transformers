@@ -291,38 +291,33 @@ class TestCommsManager(TestCasePlus):
         """Coalescing applies only to linear MoE blocks running all-reduce EP (skips norms, all_to_all, MegaMoE)."""
         mgr = CommsManager()
         tiny_cfg = DeepseekV2ModelTester(None).get_config()
+        mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: object()))
 
-        def hooked_moe():
-            moe = DeepseekV2Moe(tiny_cfg)
-            moe.experts._is_hooked = moe.shared_experts.down_proj._is_hooked = True
-            return moe
+        moe = DeepseekV2Moe(tiny_cfg)
+        moe.experts._is_hooked = moe.shared_experts.down_proj._is_hooked = True
 
-        # Linear MoE block passes; adding a post-combine norm disqualifies it
-        moe = hooked_moe()
+        # 1. Linear MoE block passes; adding a post-combine norm disqualifies it
         self.assertTrue(mgr._is_coalescable_moe(moe))
         moe.post_mlp_layernorm = nn.RMSNorm(tiny_cfg.hidden_size)
         self.assertFalse(mgr._is_coalescable_moe(moe))
+        del moe.post_mlp_layernorm
 
-        # configure() only installs coalescing when EP finishes with all_reduce_forward
-        group = object()
-        mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: group))
+        # 2. configure() installs coalescing only when EP finishes with all_reduce_forward
         cases = (
             ("auto", None, True),  # default EP uses AllReduceEP at inference -> coalescable
             ("all_reduce", None, True),  # explicit AllReduceEP -> coalescable
             ("all_to_all", None, False),  # AllToAllEP returns full output -> skip
             ("auto", "deepgemm_megamoe", False),  # MegaMoE uses all_gather (full output) -> skip
         )
-        for ep_impl, experts_impl, expected in cases:
-            moe = hooked_moe()
-            if experts_impl is not None:
-                moe.get_experts_implementation = lambda impl=experts_impl: {"": impl}
-            cfg = DistributedConfig(tp_size=2, ep_size=2, ep_implementation=ep_impl)
-            with (
-                patch("torch.distributed.is_initialized", return_value=True),
-                patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
-            ):
-                mgr.configure(moe, mesh_mgr, cfg)
-            self.assertEqual("forward" in moe.__dict__, expected)
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
+        ):
+            for ep_impl, experts_impl, expected in cases:
+                moe.__dict__.pop("forward", None)
+                moe.get_experts_implementation = lambda: {"": experts_impl}
+                mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation=ep_impl))
+                self.assertEqual("forward" in moe.__dict__, expected)
 
     def test_moe_coalescing_bias_and_compile(self):
         """Coalescing collapses 2 sibling all-reduces to 1 (eager & compile) while keeping 1x rank-0 bias and gating."""

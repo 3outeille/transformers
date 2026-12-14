@@ -38,12 +38,6 @@ if is_torch_distributed_available():
     from torch.distributed import _functional_collectives as funcol
 
 
-# Linear-only MoE children: any extra child (e.g. post_mlp_layernorm) skips coalescing automatically.
-_COALESCABLE_MOE_CHILDREN = frozenset(
-    {"experts", "gate", "router", "shared_expert", "shared_experts", "shared_expert_gate"}
-)
-
-
 # ---------------------------------------------------------------------------
 # 1. Traceable autograd collectives (training + torch.compile fullgraph)
 # ---------------------------------------------------------------------------
@@ -156,7 +150,10 @@ class CommsManager:
         children = module._modules
         experts = children.get("experts")
         shared = children.get("shared_experts") or children.get("shared_expert")
-        is_linear_moe = experts is not None and shared is not None and children.keys() <= _COALESCABLE_MOE_CHILDREN
+        # Strict allowlist of children known to be linear between routed and shared branches;
+        # any extra child (e.g. post_mlp_layernorm) skips coalescing so outputs cannot silently corrupt.
+        allowed_children = {"experts", "gate", "router", "shared_expert", "shared_experts", "shared_expert_gate"}
+        is_linear_moe = experts is not None and shared is not None and children.keys() <= allowed_children
         is_both_sharded = getattr(experts, "_is_hooked", False) and getattr(
             getattr(shared, "down_proj", None), "_is_hooked", False
         )

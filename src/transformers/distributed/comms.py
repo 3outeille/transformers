@@ -143,6 +143,7 @@ class CommsManager:
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
                 self._install_moe_coalescing(model, tp_group, ep_group)
 
+        # Register an optional fast inference all-reduce kernel (e.g. SymmMem over NVLink); "nccl" uses the default path.
         tp_all_reduce_impl = distributed_config.tp_all_reduce_implementation
         if tp_all_reduce_impl == "nccl":
             return
@@ -155,7 +156,7 @@ class CommsManager:
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
         """True when module linearly sums partial outputs from EP experts and TP shared_experts.
 
-        Guards: linear children only (no post-combine norm), both branches sharded and reduced via
+        Requires linear children only (no post-combine norm), both branches sharded and reduced via
         all-reduce (not replicated, all-to-all, or all-gather), and no outer parallel hook on module/shared.
         """
         children = module._modules

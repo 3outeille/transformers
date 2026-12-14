@@ -373,12 +373,19 @@ if is_torch_available():
 
     @torch.library.custom_op("transformers::symm_mem_all_reduce", mutates_args=())
     def _symm_mem_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+        """Opaque torch.compile entry point for SymmMemAllReduce.
+
+        Keeps the dynamic size check (nbytes <= max_bytes) and in-place mutation of the persistent
+        symmetric-memory buffer out of the FX graph, so one compiled graph handles both small decode
+        tensors (SymmMem) and large prefills (runtime fallback to torch.distributed).
+        """
         kernel = SymmMemAllReduce._active.get(group_name)
-        if kernel is not None:
-            out = kernel._try_run(tensor)
-            if out is not None:
-                return out
-        return _all_reduce_op(tensor.clone(), kernel.group if kernel is not None else group_name)
+        out = kernel._try_run(tensor) if kernel is not None else None
+        if out is not None:
+            return out
+        # Tensor exceeds max_bytes (or kernel was destroyed): fall back to torch.distributed.
+        target = kernel.group if kernel is not None else group_name
+        return _all_reduce_op(tensor.clone(), target)
 
     @_symm_mem_all_reduce_op.register_fake
     def _(tensor, group_name):

@@ -15,9 +15,15 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import importlib.metadata
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+
+from packaging import version
 
 from ..utils import is_torch_greater_or_equal
 from ..utils.generic import GeneralInterface
@@ -109,6 +115,7 @@ class CommsManager:
         # torch.library.custom_op only accepts tensors and primitives (not ProcessGroup objects), and PyTorch
         # has no public name -> ProcessGroup lookup, so we record registered groups here for fast_all_reduce.
         self._process_groups_by_name: dict[str, object] = {}
+        self._thread_scope = threading.local()
 
     def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:
         """Register an optional fast kernel for op_name; returning None from it means "not eligible, so fall back
@@ -127,6 +134,19 @@ class CommsManager:
         self._teardowns.clear()
         self._deferred_groups.clear()
         self._process_groups_by_name.clear()
+
+    @contextlib.contextmanager
+    def fast_reduce_scope(self, enabled: bool = True):
+        """Control whether fast-path overrides (e.g. SymmMem / FlashInfer MNNVL) may run on the calling thread."""
+        prev = getattr(self._thread_scope, "fast_reduce_enabled", True)
+        self._thread_scope.fast_reduce_enabled = enabled
+        try:
+            yield
+        finally:
+            self._thread_scope.fast_reduce_enabled = prev
+
+    def _is_fast_reduce_enabled(self) -> bool:
+        return getattr(self._thread_scope, "fast_reduce_enabled", True)
 
     def configure(
         self,
@@ -223,6 +243,8 @@ class CommsManager:
 
         Each kernel returns None when it does not apply (e.g. training).
         """
+        if not torch.compiler.is_compiling() and not self._is_fast_reduce_enabled():
+            return None
         for fn in self._fast_kernels[op_name]:
             out = fn(*args)
             if out is not None:
@@ -357,6 +379,7 @@ class SymmMemAllReduce:
             if handle.multicast_ptr
             else torch.ops.symm_mem.two_shot_all_reduce_
         )
+        atexit.register(self.destroy)
 
     def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
         if (
@@ -398,3 +421,148 @@ class AllReduceKernelInterface(GeneralInterface):
 
 
 ALL_REDUCE_KERNELS: AllReduceKernelInterface = AllReduceKernelInterface()
+
+
+# ---------------------------------------------------------------------------
+# 4. FlashInfer MNNVL fast-path override (via Hub kernel or flashinfer >= 0.7.3)
+# ---------------------------------------------------------------------------
+
+_MNNVL_WORLD_SIZES = frozenset({2, 4, 8, 16, 32, 64})
+_MIN_FLASHINFER_VERSION = version.parse("0.7.3")
+
+
+def _check_flashinfer_version() -> None:
+    """Guard against older FlashInfer builds that can fault under Blackwell CUDA graphs."""
+    for dist_name in ("flashinfer-python", "flashinfer-jit-cache"):
+        try:
+            installed = version.parse(importlib.metadata.version(dist_name))
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        if installed < _MIN_FLASHINFER_VERSION:
+            raise RuntimeError(
+                f"FlashInferMNNVLAllReduce requires flashinfer >= {_MIN_FLASHINFER_VERSION}, "
+                f"found {dist_name} {installed}."
+            )
+
+
+def _load_mnnvl_comm_module():
+    """Load the FlashInfer MNNVL comm module (checking version requirements)."""
+    _check_flashinfer_version()
+    import flashinfer.comm as flashinfer_comm
+    from flashinfer.comm.mnnvl import TorchDistBackend
+
+    return flashinfer_comm, TorchDistBackend
+
+
+class FlashInferMNNVLAllReduce:
+    """Fast-path inference all-reduce via FlashInfer MNNVL multicast workspace.
+
+    Allocates one process-wide MNNVL workspace over a Gloo CPU group (before CUDA graph capture) and unmaps it via
+    atexit while the CUDA context is still alive. Ineligible calls (training, large prefill > max_bytes,
+    unaligned hidden dims, unsupported world sizes) return None to fall back to CommsManager's baseline.
+    """
+
+    def __init__(
+        self,
+        group,
+        *,
+        model: nn.Module | None = None,
+        hidden_size: int | None = None,
+        dtype: torch.dtype | None = None,
+        max_bytes: int = 64 * 1024 * 1024,
+        launch_with_pdl: bool = True,
+        device: torch.device | None = None,
+        **_kwargs,
+    ):
+        if hidden_size is None and model is not None:
+            config = getattr(model, "config", None)
+            text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+            hidden_size = getattr(text_config, "hidden_size", None)
+        if dtype is None:
+            dtype = (getattr(model, "dtype", None) if model is not None else None) or torch.bfloat16
+        if hidden_size is None:
+            raise ValueError("FlashInfer MNNVL requires hidden_size.")
+        world_size = dist.get_world_size(group)
+        if world_size not in _MNNVL_WORLD_SIZES:
+            raise ValueError(f"FlashInfer MNNVL supports world sizes {sorted(_MNNVL_WORLD_SIZES)}, got {world_size}.")
+        if dtype not in _SYMM_MEM_DTYPES:
+            raise ValueError(f"FlashInfer MNNVL supports dtypes {_SYMM_MEM_DTYPES}, got {dtype}.")
+        if (hidden_size * torch.empty((), dtype=dtype).element_size()) % 16 != 0:
+            raise ValueError("FlashInfer MNNVL requires hidden_size * element_size to be 16-byte aligned.")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("FlashInferMNNVLAllReduce must be initialized outside CUDA graph capture.")
+
+        flashinfer_comm, torch_dist_backend = _load_mnnvl_comm_module()
+
+        self.group = group
+        self.group_name = group.group_name
+        self.world_size = world_size
+        self.max_bytes = max_bytes
+        self.launch_with_pdl = launch_with_pdl
+        self.device = device or torch.device("cuda", torch.cuda.current_device())
+        self._comm = flashinfer_comm
+
+        # Exchange IPC/multicast handles over a dedicated Gloo CPU group.
+        self._cpu_group = dist.new_group(ranks=dist.get_process_group_ranks(group), backend="gloo")
+        elem_bytes = torch.empty((), dtype=dtype).element_size()
+        with torch.cuda.device(self.device):
+            self._workspace = flashinfer_comm.create_allreduce_fusion_workspace(
+                backend="mnnvl",
+                world_size=world_size,
+                rank=dist.get_rank(group),
+                max_token_num=max_bytes // (hidden_size * elem_bytes),
+                hidden_dim=hidden_size,
+                dtype=dtype,
+                comm_backend=torch_dist_backend(group=self._cpu_group),
+                group=self._cpu_group,
+            )
+        if not getattr(self._workspace, "mc_ptr", 0):
+            self.destroy()
+            raise RuntimeError("FlashInfer MNNVL workspace has no NVLink multicast pointer on this topology.")
+
+        atexit.register(self.destroy)
+
+    def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
+        if (
+            self._workspace is None
+            or torch.is_grad_enabled()
+            or not tensor.is_cuda
+            or tensor.dim() < 2
+            or not tensor.is_contiguous()
+            or tensor.dtype not in _SYMM_MEM_DTYPES
+            or tensor.numel() == 0
+            or group is not self.group
+        ):
+            return None
+
+        hidden = tensor.shape[-1]
+        if (hidden * tensor.element_size()) % 16 != 0:
+            return None
+        rows = tensor.numel() // hidden
+        if not self._workspace.is_buffer_size_sufficient(
+            tp_size=self.world_size,
+            num_tokens=rows,
+            hidden_dim=hidden,
+            dtype=tensor.dtype,
+        ):
+            return None
+
+        x2d = tensor.view(-1, hidden)
+        out = self._comm.allreduce_fusion(
+            input=x2d,
+            workspace=self._workspace,
+            pattern=self._comm.AllReduceFusionPattern.kAllReduce,
+            launch_with_pdl=self.launch_with_pdl,
+            trigger_completion_at_end=x2d.shape[0] > 16,
+        )
+        return out.view(tensor.shape)
+
+    def destroy(self) -> None:
+        workspace = getattr(self, "_workspace", None)
+        self._workspace = None
+        if workspace is not None:
+            workspace.destroy()
+
+
+if is_torch_distributed_available():
+    ALL_REDUCE_KERNELS.register("flashinfer", FlashInferMNNVLAllReduce)

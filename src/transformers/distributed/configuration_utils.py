@@ -86,6 +86,7 @@ class DistributedConfig:
 
             - "nccl" keeps the default torch.distributed baseline, with no extra workspace memory (default).
             - "symm_mem" uses PyTorch symmetric memory (SymmMemAllReduce) over NVLink.
+            - "flashinfer" uses FlashInfer MNNVL (FlashInferMNNVLAllReduce, requires flashinfer >= 0.7.3).
             - Any other name must be registered in ALL_REDUCE_KERNELS (via ALL_REDUCE_KERNELS.register(name, cls)).
     """
 

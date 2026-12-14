@@ -26,8 +26,14 @@ from tests.distributed_testing_utils import run_distributed
 from tests.models.deepseek_v2.test_modeling_deepseek_v2 import DeepseekV2ModelTester
 from transformers import DeepseekV2ForCausalLM
 from transformers.distributed import DistributedConfig
-from transformers.distributed.comms import CommsManager, SymmMemAllReduce, comms_manager
-from transformers.distributed.tensor_parallel import apply_tensor_parallelism
+from transformers.distributed.comms import (
+    CommsManager,
+    FlashInferMNNVLAllReduce,
+    SymmMemAllReduce,
+    _check_flashinfer_version,
+    comms_manager,
+)
+from transformers.distributed.tensor_parallel import AllReduceParallel, apply_tensor_parallelism
 from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
@@ -198,6 +204,104 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
             comms_manager.destroy()
 
 
+def _worker_all_reduce_parallel_and_fast_scope(rank):
+    world_size = dist.get_world_size()
+    expected_sum = float(sum(range(1, world_size + 1)))
+    tp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("tp",))
+    hits = 0
+
+    def tag_override(tensor, group):
+        nonlocal hits
+        hits += 1
+        out = tensor.clone()
+        dist.all_reduce(out, group=group)
+        return out + 10.0
+
+    comms_manager.destroy()
+    comms_manager.register("all_reduce_forward", tag_override)
+    try:
+        style, x = AllReduceParallel(), torch.full((2, 8), float(rank + 1))
+        with torch.no_grad():
+            # Default thread scope -> hits registered fast override
+            torch.testing.assert_close(
+                style.transform_output_post_forward(nn.Identity(), x, tp_mesh),
+                torch.full_like(x, expected_sum + 10.0),
+            )
+            # fast_reduce_scope(enabled=False) -> bypasses fast override on this thread
+            with comms_manager.fast_reduce_scope(enabled=False):
+                torch.testing.assert_close(
+                    style.transform_output_post_forward(nn.Identity(), x.clone(), tp_mesh),
+                    torch.full_like(x, expected_sum),
+                )
+        assert hits == 1
+    finally:
+        comms_manager.destroy()
+
+
+def _worker_flashinfer_mnnvl_kernel(rank):
+    torch.cuda.set_device(rank)
+    pg, dev = dist.group.WORLD, torch.device(f"cuda:{rank}")
+    expected_sum = float(sum(range(1, dist.get_world_size() + 1)))
+    calls, destroyed = 0, False
+
+    class FakeWorkspace:
+        mc_ptr = 0x1234
+
+        def is_buffer_size_sufficient(self, *, num_tokens, **_kwargs):
+            return num_tokens <= 8
+
+        def destroy(self):
+            nonlocal destroyed
+            destroyed = True
+
+    def fake_fusion(*, input, **_kwargs):
+        nonlocal calls
+        calls += 1
+        out = input.clone()
+        dist.all_reduce(out, group=pg)
+        return out
+
+    fake_comm = SimpleNamespace(
+        AllReduceFusionPattern=SimpleNamespace(kAllReduce=0),
+        create_allreduce_fusion_workspace=lambda **_kwargs: FakeWorkspace(),
+        allreduce_fusion=fake_fusion,
+    )
+    fake_backend = lambda group: SimpleNamespace(group=group)  # noqa: E731
+
+    comms_manager.destroy()
+    with patch("transformers.distributed.comms._load_mnnvl_comm_module", return_value=(fake_comm, fake_backend)):
+        mnnvl = FlashInferMNNVLAllReduce(pg, hidden_size=16, dtype=torch.bfloat16, device=dev)
+    comms_manager.register("all_reduce_forward", mnnvl, teardown=mnnvl.destroy)
+
+    try:
+        # 1. Eligible decode tensors hit MNNVL; oversized prefills (> 8 tokens) and non-contiguous tensors fall back
+        with torch.no_grad():
+            small = torch.full((4, 16), float(rank + 1), dtype=torch.bfloat16, device=dev)
+            large = torch.full((16, 16), float(rank + 1), dtype=torch.bfloat16, device=dev)
+            non_contig = torch.full((16, 4), float(rank + 1), dtype=torch.bfloat16, device=dev).t()
+
+            for tensor, expected_calls in ((small, 1), (large, 1), (non_contig.contiguous(), 2), (non_contig, 2)):
+                torch.testing.assert_close(
+                    comms_manager.all_reduce_forward(tensor, pg), torch.full_like(tensor, expected_sum)
+                )
+                assert calls == expected_calls
+
+        # 2. Training tensors bypass MNNVL so autograd stays exact
+        x_train = torch.full((4, 16), float(rank + 1), dtype=torch.bfloat16, device=dev, requires_grad=True)
+        comms_manager.all_reduce_forward(x_train, pg).sum().backward()
+        assert calls == 2
+        torch.testing.assert_close(x_train.grad, torch.ones_like(x_train))
+
+        # 3. Traces cleanly under torch.compile(fullgraph=True) via transformers::fast_all_reduce
+        compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
+        with torch.no_grad():
+            torch.testing.assert_close(compiled(small), torch.full_like(small, expected_sum))
+        assert calls == 3
+    finally:
+        comms_manager.destroy()
+    assert destroyed
+
+
 # ---------------------------------------------------------------------------
 # Test suite
 # ---------------------------------------------------------------------------
@@ -247,3 +351,20 @@ class TestCommsManager(TestCasePlus):
         with tempfile.TemporaryDirectory() as tmpdir:
             DeepseekV2ForCausalLM(DeepseekV2ModelTester(None).get_config()).save_pretrained(tmpdir)
             run_distributed(world_size=2, backend="nccl")(_worker_deepseek_v2_end_to_end)(tmpdir)
+
+    def test_flashinfer_version_guard(self):
+        """FlashInfer builds older than 0.7.3 are rejected to avoid Blackwell CUDA graph faults."""
+        with patch("transformers.distributed.comms.importlib.metadata.version", return_value="0.7.2"):
+            with self.assertRaises(RuntimeError):
+                _check_flashinfer_version()
+        with patch("transformers.distributed.comms.importlib.metadata.version", return_value="0.7.3"):
+            _check_flashinfer_version()
+
+    def test_all_reduce_parallel_and_fast_reduce_scope(self):
+        """AllReduceParallel routes plain tensors through comms_manager and honors thread-local fast_reduce_scope."""
+        run_distributed(world_size=2, backend="gloo")(_worker_all_reduce_parallel_and_fast_scope)()
+
+    @require_torch_multi_gpu
+    def test_flashinfer_mnnvl_kernel(self):
+        """FlashInferMNNVLAllReduce enforces shape/layout/training guards and compiles via fast_all_reduce."""
+        run_distributed(world_size=2, backend="nccl")(_worker_flashinfer_mnnvl_kernel)()

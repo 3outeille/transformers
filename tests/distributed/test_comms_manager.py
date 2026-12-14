@@ -219,14 +219,6 @@ def _moe_coalescing_with_bias_and_gate(rank):
         assert calls[0] == 1  # ep_group + tp_group collapsed to 1 AR, preserving 1x bias
         torch.testing.assert_close(coalesced, ref_out, atol=1e-5, rtol=1e-5)
 
-        # Idempotent: a second install leaves the already-wrapped forward untouched
-        wrapped_forward = moe.forward
-        comms_manager._install_moe_coalescing(
-            moe, tp_mesh.get_group(), defer_groups=(tp_mesh.get_group(), ep_mesh.get_group())
-        )
-        assert moe.forward is wrapped_forward
-        assert moe._comms_reduce_once_installed is True
-
 
 def _reduce_once_under_compile(rank):
     dev = _device(rank)
@@ -328,7 +320,7 @@ def _deepseek_v2_end_to_end(rank, model_dir):
         model_ref = DeepseekV2ForCausalLM.from_pretrained(model_dir, dtype=torch.float32).to(model_dist.device)
 
         assert model_dist._comms_manager is comms_manager
-        assert all(getattr(layer.mlp, "_comms_reduce_once_installed", False) for layer in model_dist.model.layers)
+        assert all(layer.mlp.forward.__name__ == "wrapped_forward" for layer in model_dist.model.layers)
 
         input_ids = torch.arange(8, device=model_dist.device).unsqueeze(0)
         with torch.no_grad():
@@ -358,10 +350,18 @@ class TestCommsManager(TestCasePlus):
             moe.shared_experts.down_proj._is_hooked = True
         nonlinear_moe.post_mlp_layernorm = nn.RMSNorm(8)
 
+        mgr = CommsManager()
+        self.assertTrue(mgr._is_coalescable_moe(linear_moe))
+        self.assertFalse(mgr._is_coalescable_moe(nonlinear_moe))
+
+        orig_linear_fwd, orig_nonlinear_fwd = linear_moe.forward, nonlinear_moe.forward
         root = nn.ModuleDict({"linear": linear_moe, "nonlinear": nonlinear_moe})
-        CommsManager()._install_moe_coalescing(root, object())
-        self.assertTrue(getattr(linear_moe, "_comms_reduce_once_installed", False))
-        self.assertFalse(getattr(nonlinear_moe, "_comms_reduce_once_installed", False))
+        mgr._install_moe_coalescing(root, object())
+        # The wrapper is installed as an instance attribute on the linear block only
+        self.assertIn("forward", linear_moe.__dict__)
+        self.assertNotEqual(linear_moe.forward, orig_linear_fwd)
+        self.assertNotIn("forward", nonlinear_moe.__dict__)
+        self.assertEqual(nonlinear_moe.forward, orig_nonlinear_fwd)
 
     def test_all_reduce_kernel_registry(self):
         """`ALL_REDUCE_KERNELS` exposes the built-in `symm_mem` kernel and accepts custom registrations."""

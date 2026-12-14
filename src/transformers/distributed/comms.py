@@ -147,38 +147,38 @@ class CommsManager:
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
                 self._install_moe_coalescing(model, tp_group, defer_groups=(tp_group, ep_group))
 
+    def _is_coalescable_moe(self, module: nn.Module) -> bool:
+        """True when `module` linearly sums EP-sharded `experts` and TP-sharded `shared_experts`."""
+        children = module._modules
+        experts = children.get("experts")
+        shared = children.get("shared_experts") or children.get("shared_expert")
+        is_linear_moe = experts is not None and shared is not None and children.keys() <= _COALESCABLE_MOE_CHILDREN
+        is_both_sharded = getattr(experts, "_is_hooked", False) and getattr(
+            getattr(shared, "down_proj", None), "_is_hooked", False
+        )
+        has_no_outer_hook = not getattr(module, "_is_hooked", False) and not getattr(shared, "_is_hooked", False)
+        return is_linear_moe and is_both_sharded and has_no_outer_hook
+
     def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups: tuple | None = None) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded."""
         groups = defer_groups or (group,)
         for module in model.modules():
-            children = module._modules
-            experts = children.get("experts")
-            shared = children.get("shared_experts") or children.get("shared_expert")
-            if not (
-                not getattr(module, "_comms_reduce_once_installed", False)
-                and children
-                and children.keys() <= _COALESCABLE_MOE_CHILDREN  # no post-combine norm, e.g. post_mlp_layernorm
-                and getattr(experts, "_is_hooked", False)  # routed experts all-reduce on EP
-                and getattr(getattr(shared, "down_proj", None), "_is_hooked", False)  # shared MLP all-reduces on TP
-                and not getattr(shared, "_is_hooked", False)  # shared container has no separate parallel style
-            ):
-                continue
+            if self._is_coalescable_moe(module):
 
-            def wrapped_forward(*args, original_forward=module.forward, **kwargs):
-                if torch.is_grad_enabled():  # training keeps per-op collectives so autograd/recompute stay exact
-                    return original_forward(*args, **kwargs)
-                self._deferred_groups.append(groups)
-                try:
-                    output = original_forward(*args, **kwargs)
-                finally:
-                    self._deferred_groups.pop()
-                # Some MoE blocks return (hidden_states, router_logits): only hidden_states is partial; router_logits is replicated.
-                if isinstance(output, tuple):
-                    return (self.all_reduce_forward(output[0], group), *output[1:])
-                return self.all_reduce_forward(output, group)
+                def wrapped_forward(*args, original_forward=module.forward, **kwargs):
+                    if torch.is_grad_enabled():  # training keeps per-op collectives so autograd/recompute stay exact
+                        return original_forward(*args, **kwargs)
+                    self._deferred_groups.append(groups)
+                    try:
+                        output = original_forward(*args, **kwargs)
+                    finally:
+                        self._deferred_groups.pop()
+                    # Some MoE blocks return (hidden_states, router_logits): only hidden_states is partial; router_logits is replicated.
+                    if isinstance(output, tuple):
+                        return (self.all_reduce_forward(output[0], group), *output[1:])
+                    return self.all_reduce_forward(output, group)
 
-            module.forward = wrapped_forward
-            module._comms_reduce_once_installed = True
+                module.forward = wrapped_forward
 
     def _try_fast_kernel(self, op_name: str, *args) -> torch.Tensor | None:
         """Return the first fast kernel's result, or `None` if every kernel declines the call.

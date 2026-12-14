@@ -38,7 +38,7 @@ if is_torch_distributed_available():
     from torch.distributed import _functional_collectives as funcol
 
 
-# Linear-only MoE children: any extra child (e.g. `post_mlp_layernorm`) skips coalescing automatically.
+# Linear-only MoE children: any extra child (e.g. post_mlp_layernorm) skips coalescing automatically.
 _COALESCABLE_MOE_CHILDREN = frozenset(
     {"experts", "gate", "router", "shared_expert", "shared_experts", "shared_expert_gate"}
 )
@@ -51,10 +51,10 @@ _COALESCABLE_MOE_CHILDREN = frozenset(
 if is_torch_distributed_available():
 
     def _all_reduce_op(tensor: torch.Tensor, group) -> torch.Tensor:
-        """Sum `tensor` across `group`, in place, accepting either a `ProcessGroup` or a group name.
+        """Sum tensor across group, in place, accepting either a ProcessGroup or a group name.
 
-        Under `torch.compile` callers pass `group.group_name` so Dynamo/AOTAutograd trace functional collectives;
-        in eager mode they pass the `ProcessGroup` for the low-overhead in-place `dist.all_reduce`.
+        Under torch.compile callers pass group.group_name so Dynamo/AOTAutograd trace functional collectives;
+        in eager mode they pass the ProcessGroup for the low-overhead in-place dist.all_reduce.
         """
         if isinstance(group, str):
             return funcol.wait_tensor(funcol.all_reduce(tensor, "sum", group))
@@ -104,12 +104,12 @@ if is_torch_distributed_available():
 
 
 class CommsManager:
-    """Single owner for distributed collectives across TP, EP, eager mode, CUDA graphs, and `torch.compile`.
+    """Single owner for distributed collectives across TP, EP, eager mode, CUDA graphs, and torch.compile.
 
-    - Parallel styles declare *what* to communicate (`all_reduce_forward`, `all_reduce_backward`, `all_to_all`, `all_gather`).
-    - `configure()` wires MoE sibling all-reduce coalescing once after model sharding.
-    - `register()` plugs in optional fast-path kernels (e.g. `SymmMemAllReduce`); returning `None` falls through
-      cleanly to the `torch.distributed` baseline (`_c10d_functional` for training/compile, in-place `dist.*` eager).
+    - Parallel styles declare *what* to communicate (all_reduce_forward, all_reduce_backward, all_to_all, all_gather).
+    - configure() wires MoE sibling all-reduce coalescing once after model sharding.
+    - register() plugs in optional fast-path kernels (e.g. SymmMemAllReduce); returning None falls through
+      cleanly to the torch.distributed baseline (_c10d_functional for training/compile, in-place dist.* eager).
     """
 
     def __init__(self):
@@ -118,8 +118,8 @@ class CommsManager:
         self._deferred_groups: list[tuple] = []
 
     def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:
-        """Register an optional fast kernel for `op_name`; returning `None` from it means "not eligible, so fall back
-        to `torch.distributed`". `teardown` runs once from `destroy()` to release the kernel's resources."""
+        """Register an optional fast kernel for op_name; returning None from it means "not eligible, so fall back
+        to torch.distributed". teardown runs once from destroy() to release the kernel's resources."""
         self._fast_kernels[op_name].append(fn)
         if teardown is not None and teardown not in self._teardowns:
             self._teardowns.append(teardown)
@@ -148,14 +148,14 @@ class CommsManager:
                 self._install_moe_coalescing(model, tp_group, defer_groups=(tp_group, ep_group))
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
-        """True when `module` linearly sums EP-sharded `experts` and TP-sharded `shared_experts`.
+        """True when module linearly sums EP-sharded experts and TP-sharded shared_experts.
 
-        Each check guards against a silent wrong-output bug:
-        - `is_linear_moe`: requires no post-combine non-linearity inside the block (e.g. `AXK1MoE.post_mlp_layernorm`).
-        - `is_both_sharded`: both branches must output partial sums; models with replicated `shared_experts` (e.g.
-          `deepseek_v4`, `afmoe`) would otherwise be scaled by `world_size`.
-        - `has_no_outer_hook`: skips blocks or `shared_experts` containers that already have their own parallel style
-          (e.g. `inkling` hooking `shared_experts` directly, or a custom `tp_plan` on `mlp`).
+                Each check guards against a silent wrong-output bug:
+                - is_linear_moe: requires no post-combine non-linearity inside the block (e.g. AXK1MoE.post_mlp_layernorm).
+                - is_both_sharded: both branches must output partial sums; models with replicated shared_experts (e.g.
+        deepseek_v4, afmoe) would otherwise be scaled by world_size.
+                - has_no_outer_hook: skips blocks or shared_experts containers that already have their own parallel style
+                  (e.g. inkling hooking shared_experts directly, or a custom tp_plan on mlp).
         """
         children = module._modules
         experts = children.get("experts")
@@ -170,14 +170,14 @@ class CommsManager:
     def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups: tuple | None = None) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded.
 
-        Under `tp_size == ep_size > 1`, addition is linear so two inner all-reduces collapse into one on block exit:
+        Under tp_size == ep_size > 1, addition is linear so two inner all-reduces collapse into one on block exit:
 
             Before (2 all-reduces):                      After (1 all-reduce):
               experts ──► AR(ep) ─┐                        experts ──────────┐
                                   ├──► (+) ──► out                           ├──► (+) ──► AR ──► out
               shared  ──► AR(tp) ─┘                        shared  ──────────┘
 
-        Skipped when a non-linear op lives inside the block (e.g. `AXK1MoE.post_mlp_layernorm`):
+        Skipped when a non-linear op lives inside the block (e.g. AXK1MoE.post_mlp_layernorm):
 
               experts ──┐
                         ├──► (+) ──► RMSNorm ──► AR      WRONG: AR(RMSNorm(a + b)) != RMSNorm(AR(a + b))
@@ -203,10 +203,10 @@ class CommsManager:
                 module.forward = wrapped_forward
 
     def _try_fast_kernel(self, op_name: str, *args) -> torch.Tensor | None:
-        """Return the first fast kernel's result, or `None` if every kernel declines the call.
+        """Return the first fast kernel's result, or None if every kernel declines the call.
 
         Optional kernels (NVLink SymmMem, FlashInfer MNNVL) decline whenever their specialization does not apply —
-        training, oversized prefill, CPU tensors — so the caller cleanly falls back to `torch.distributed`.
+        training, oversized prefill, CPU tensors — so the caller cleanly falls back to torch.distributed.
         """
         for fn in self._fast_kernels[op_name]:
             out = fn(*args)
@@ -215,7 +215,7 @@ class CommsManager:
         return None
 
     def all_reduce_forward(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        """Sum partial activations across `group` (identity backward in training; supports MoE coalescing and fast kernels at inference)."""
+        """Sum partial activations across group (identity backward in training; supports MoE coalescing and fast kernels at inference)."""
         if dist.get_world_size(group) <= 1 or any(group in g for g in self._deferred_groups):
             return tensor
 
@@ -229,7 +229,7 @@ class CommsManager:
         return _all_reduce_op(tensor, target)
 
     def all_reduce_backward(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        """No-op in forward and at inference; sums partial input gradients across `group` during backward."""
+        """No-op in forward and at inference; sums partial input gradients across group during backward."""
         if dist.get_world_size(group) <= 1 or not (torch.is_grad_enabled() and tensor.requires_grad):
             return tensor
         target = group.group_name if torch.compiler.is_compiling() else group
@@ -242,7 +242,7 @@ class CommsManager:
         input_splits: list[int],
         group,
     ) -> torch.Tensor:
-        """Exchange variable-sized token splits across `group`, always returning a waited tensor safe for custom kernels."""
+        """Exchange variable-sized token splits across group, always returning a waited tensor safe for custom kernels."""
         if dist.get_world_size(group) <= 1:
             return tensor
 
@@ -261,7 +261,7 @@ class CommsManager:
         return out
 
     def all_gather(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        """Gather equal-sized slices from every rank in `group` along dim 0."""
+        """Gather equal-sized slices from every rank in group along dim 0."""
         world_size = dist.get_world_size(group)
         if world_size <= 1:
             return tensor
@@ -291,7 +291,7 @@ _ACTIVE_SYMM_MEM: dict[str, SymmMemAllReduce] = {}
 
 
 class SymmMemAllReduce:
-    """Fast-path inference all-reduce over NVLink (`multimem_all_reduce_` when NVLS is ready, else `two_shot`)."""
+    """Fast-path inference all-reduce over NVLink (multimem_all_reduce_ when NVLS is ready, else two_shot)."""
 
     def __init__(
         self,
@@ -335,13 +335,13 @@ class SymmMemAllReduce:
             or torch.is_grad_enabled()
             or not tensor.is_cuda
             or tensor.dtype not in _SYMM_MEM_DTYPES
-            # This workspace is bound to `self.group_name`, so it cannot serve a different group instance.
+            # This workspace is bound to self.group_name, so it cannot serve a different group instance.
             or group is not self.group
         ):
             return None
 
         if torch.compiler.is_compiling():
-            # Route through a custom op so Dynamo never inspects `.nbytes` on symbolic FakeTensors.
+            # Route through a custom op so Dynamo never inspects .nbytes on symbolic FakeTensors.
             return torch.ops.transformers.symm_mem_all_reduce(tensor, self.group_name)
 
         if tensor.nbytes == 0 or tensor.nbytes > self.max_bytes:
@@ -354,9 +354,9 @@ class SymmMemAllReduce:
 
 
 class AllReduceKernelInterface(GeneralInterface):
-    """Registry of optional fast-path inference all-reduce kernels (e.g. `"symm_mem"`).
+    """Registry of optional fast-path inference all-reduce kernels (e.g. "symm_mem").
 
-    Register custom kernels with `ALL_REDUCE_KERNELS.register(name, cls)`.
+    Register custom kernels with ALL_REDUCE_KERNELS.register(name, cls).
     """
 
     _global_mapping = {}

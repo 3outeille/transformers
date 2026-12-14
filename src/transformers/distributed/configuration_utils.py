@@ -86,10 +86,7 @@ class DistributedConfig:
 
             - "nccl" keeps the default torch.distributed baseline, with no extra workspace memory (default).
             - "symm_mem" uses PyTorch symmetric memory (SymmMemAllReduce) over NVLink.
-            - "auto" tries the kernels registered in ALL_REDUCE_KERNELS in registration order and falls back to
-              "nccl" when none can be instantiated.
-            - Any other name must be registered in ALL_REDUCE_KERNELS (via ALL_REDUCE_KERNELS.register(name, cls))
-              and is used as a custom kernel.
+            - Any other name must be registered in ALL_REDUCE_KERNELS (via ALL_REDUCE_KERNELS.register(name, cls)).
     """
 
     tp_size: int | None = None

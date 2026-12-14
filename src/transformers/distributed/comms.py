@@ -146,27 +146,11 @@ class CommsManager:
         tp_all_reduce_impl = distributed_config.tp_all_reduce_implementation
         if tp_all_reduce_impl == "nccl":
             return
-        if tp_all_reduce_impl != "auto" and tp_all_reduce_impl not in ALL_REDUCE_KERNELS:
-            raise ValueError(
-                f"Unknown tp_all_reduce_implementation {tp_all_reduce_impl!r}; "
-                f"available: {sorted({'auto', 'nccl'} | set(ALL_REDUCE_KERNELS))}."
-            )
-        if not torch.cuda.is_available():
-            return
-
-        # "auto" tries every registered kernel in order; an explicit name tries only that one and propagates errors.
-        candidates = list(ALL_REDUCE_KERNELS) if tp_all_reduce_impl == "auto" else [tp_all_reduce_impl]
-        device = torch.device("cuda", torch.cuda.current_device())
-        for name in candidates:
-            try:
-                kernel = ALL_REDUCE_KERNELS[name](tp_group, device=device, model=model)
-            except Exception as exc:
-                if tp_all_reduce_impl != "auto":
-                    raise
-                logger.debug(f"{name} unavailable under tp_all_reduce_implementation auto: {exc}")
-            else:
-                self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
-                return
+        if tp_all_reduce_impl not in ALL_REDUCE_KERNELS:
+            raise ValueError(f"Unknown tp_all_reduce_implementation {tp_all_reduce_impl!r}.")
+        if torch.cuda.is_available():
+            kernel = ALL_REDUCE_KERNELS[tp_all_reduce_impl](tp_group, model=model)
+            self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
         """True when module linearly sums partial outputs from EP experts and TP shared_experts.

@@ -172,7 +172,8 @@ class CommsManager:
                     output = original_forward(*args, **kwargs)
                 finally:
                     self._deferred_groups.pop()
-                if isinstance(output, tuple):  # e.g. (hidden_states, router_logits) — only hidden_states is partial
+                # Some MoE blocks return (hidden_states, router_logits): only hidden_states is partial; router_logits is replicated.
+                if isinstance(output, tuple):
                     return (self.all_reduce_forward(output[0], group), *output[1:])
                 return self.all_reduce_forward(output, group)
 

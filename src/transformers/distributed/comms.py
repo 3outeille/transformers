@@ -100,7 +100,7 @@ if is_torch_distributed_available():
 class CommsManager:
     """Single owner for distributed collectives across TP, EP, eager mode, CUDA graphs, and `torch.compile`.
 
-    - Parallel styles declare *what* to communicate (`all_reduce`, `all_reduce_backward`, `all_to_all`, `all_gather`).
+    - Parallel styles declare *what* to communicate (`all_reduce_forward`, `all_reduce_backward`, `all_to_all`, `all_gather`).
     - `configure()` wires MoE sibling all-reduce coalescing once after model sharding.
     - `register()` plugs in optional fast-path kernels (e.g. `SymmMemAllReduce`); returning `None` falls through
       cleanly to the `torch.distributed` baseline (`_c10d_functional` for training/compile, in-place `dist.*` eager).
@@ -153,8 +153,8 @@ class CommsManager:
                 finally:
                     self._deferred_groups.pop()
                 if isinstance(output, tuple):
-                    return (self.all_reduce(output[0], group), *output[1:])
-                return self.all_reduce(output, group)
+                    return (self.all_reduce_forward(output[0], group), *output[1:])
+                return self.all_reduce_forward(output, group)
 
             return wrapped_forward
 
@@ -174,13 +174,13 @@ class CommsManager:
                 module.forward = _wrap(module.forward)
                 module._comms_reduce_once_installed = True
 
-    def all_reduce(self, tensor: torch.Tensor, group) -> torch.Tensor:
+    def all_reduce_forward(self, tensor: torch.Tensor, group) -> torch.Tensor:
         if dist.get_world_size(group) <= 1:
             return tensor
         if self._deferred_groups and any(group in groups for groups in self._deferred_groups):
             return tensor
 
-        for fn in self._overrides["all_reduce"]:
+        for fn in self._overrides["all_reduce_forward"]:
             if (out := fn(tensor, group)) is not None:
                 return out
 

@@ -303,7 +303,7 @@ class RowwiseParallel(TensorParallelLayer):
         )
         if use_local_inference_path:
             process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-            output = comms_manager.all_reduce(output, process_group)
+            output = comms_manager.all_reduce_forward(output, process_group)
         else:
             # Dtensor tracks whether the result is partial, sharded, or replicated.
             if not isinstance(output, DTensor):
@@ -581,7 +581,7 @@ class MoeExpertsParallel(TensorParallelLayer):
             return None
         # each rank ran its shard of every expert: sum the partial outputs
         process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-        return comms_manager.all_reduce(output, process_group)
+        return comms_manager.all_reduce_forward(output, process_group)
 
 
 class MoeIdentityParallel(TensorParallelLayer):

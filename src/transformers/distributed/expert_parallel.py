@@ -286,7 +286,7 @@ class AllReduceEP(EPImplementation):
         off_rank = (top_k_index // self.num_local_experts) != self.ep_mesh.get_local_rank()
         local_index = torch.where(off_rank, self.num_local_experts, top_k_index % self.num_local_experts)
         expert_output = self.experts_forward(hidden_states, local_index, top_k_weights.masked_fill(off_rank, 0.0))
-        return comms_manager.all_reduce(expert_output, ep_group)
+        return comms_manager.all_reduce_forward(expert_output, ep_group)
 
 
 def _uses_megamoe(experts: nn.Module) -> bool:

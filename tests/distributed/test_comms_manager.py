@@ -57,7 +57,7 @@ def _same_rank_tp_ep_meshes():
 
 @contextlib.contextmanager
 def _count_all_reduces(mgr: CommsManager = comms_manager):
-    """Spy on underlying `all_reduce` invocations without altering their execution."""
+    """Spy on underlying `all_reduce_forward` invocations without altering their execution."""
     counter = [0]
 
     def spy(_tensor, _group):
@@ -65,7 +65,7 @@ def _count_all_reduces(mgr: CommsManager = comms_manager):
         return None
 
     mgr.destroy()
-    mgr.register("all_reduce", spy)
+    mgr.register("all_reduce_forward", spy)
     try:
         yield counter
     finally:
@@ -81,9 +81,9 @@ def _collectives_train_and_inference(rank):
     pg, world_size, dev, total = dist.group.WORLD, dist.get_world_size(), _device(rank), _rank_sum()
     mgr = CommsManager()
 
-    # Inference: all_reduce, all_gather, all_to_all
+    # Inference: all_reduce_forward, all_gather, all_to_all
     with torch.no_grad():
-        reduced = mgr.all_reduce(torch.full((4, 8), float(rank + 1), device=dev), pg)
+        reduced = mgr.all_reduce_forward(torch.full((4, 8), float(rank + 1), device=dev), pg)
         torch.testing.assert_close(reduced, torch.full_like(reduced, total))
 
         gathered = mgr.all_gather(torch.full((2, 8), float(rank + 1), device=dev), pg)
@@ -95,9 +95,9 @@ def _collectives_train_and_inference(rank):
         for r in range(world_size):
             torch.testing.assert_close(recvd[2 * r : 2 * (r + 1)], torch.full((2, 4), float(r + 1), device=dev))
 
-    # Training: forward all_reduce (identity backward) + backward-only all_reduce (identity forward)
+    # Training: forward all_reduce_forward (identity backward) + backward-only all_reduce_backward (identity forward)
     x_fwd = torch.full((4, 8), float(rank + 1), device=dev, requires_grad=True)
-    y_fwd = mgr.all_reduce(x_fwd, pg)
+    y_fwd = mgr.all_reduce_forward(x_fwd, pg)
     torch.testing.assert_close(y_fwd, torch.full_like(y_fwd, total))
     y_fwd.sum().backward()
     torch.testing.assert_close(x_fwd.grad, torch.ones_like(x_fwd))
@@ -115,7 +115,7 @@ def _compile_fullgraph(rank):
 
     def fn(t):
         t = mgr.all_reduce_backward(t, pg)
-        return mgr.all_reduce(t * float(rank + 1), pg)
+        return mgr.all_reduce_forward(t * float(rank + 1), pg)
 
     compiled = torch.compile(fn, fullgraph=True)
 
@@ -148,10 +148,10 @@ def _overrides_and_teardown(rank):
         nonlocal torn_down
         torn_down = True
 
-    mgr.register("all_reduce", small_only, teardown=teardown)
+    mgr.register("all_reduce_forward", small_only, teardown=teardown)
     with torch.no_grad():
-        small = mgr.all_reduce(torch.ones((2, 4), device=dev), pg)
-        large = mgr.all_reduce(torch.ones((8, 8), device=dev), pg)
+        small = mgr.all_reduce_forward(torch.ones((2, 4), device=dev), pg)
+        large = mgr.all_reduce_forward(torch.ones((8, 8), device=dev), pg)
 
     assert hits == 1
     torch.testing.assert_close(small, torch.full_like(small, world_size + 100.0))
@@ -196,7 +196,7 @@ def _moe_coalescing_with_bias_and_gate(rank):
             self.shared_experts.down_proj = down_proj
 
         def forward(self, h):
-            routed = comms_manager.all_reduce(h @ routed_weights[rank], ep_mesh.get_group())
+            routed = comms_manager.all_reduce_forward(h @ routed_weights[rank], ep_mesh.get_group())
             shared = F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
             return routed + shared
 
@@ -239,9 +239,9 @@ def _reduce_once_under_compile(rank):
             self.shared_experts.down_proj._is_hooked = True
 
         def forward(self, a, b):
-            return comms_manager.all_reduce(a, ep_mesh.get_group()).view(2, 4, 8) + comms_manager.all_reduce(
-                b, tp_mesh.get_group()
-            )
+            return comms_manager.all_reduce_forward(a, ep_mesh.get_group()).view(
+                2, 4, 8
+            ) + comms_manager.all_reduce_forward(b, tp_mesh.get_group())
 
     block = SiblingARBlock()
     a = torch.full((8, 8), float(rank + 1), device=dev)
@@ -272,18 +272,18 @@ def _symm_mem_and_cuda_graph(rank):
     pg, dev, total = dist.group.WORLD, torch.device(f"cuda:{rank}"), _rank_sum()
     mgr = CommsManager()
     symm = SymmMemAllReduce(pg, max_bytes=64 * 1024, device=dev)
-    mgr.register("all_reduce", symm, teardown=symm.destroy)
+    mgr.register("all_reduce_forward", symm, teardown=symm.destroy)
 
     try:
         # Small tensor -> SymmMem; large tensor (> 64 KiB) -> NCCL fallback
         with torch.no_grad():
             for shape in ((4, 1024), (64, 1024)):
                 t = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
-                torch.testing.assert_close(mgr.all_reduce(t, pg), torch.full_like(t, total))
+                torch.testing.assert_close(mgr.all_reduce_forward(t, pg), torch.full_like(t, total))
 
         # Training -> declines SymmMem, preserves autograd
         trn = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev, requires_grad=True)
-        out = mgr.all_reduce(trn, pg)
+        out = mgr.all_reduce_forward(trn, pg)
         torch.testing.assert_close(out, torch.full_like(trn, total))
         out.sum().backward()
         torch.testing.assert_close(trn.grad, torch.ones_like(trn))
@@ -293,18 +293,18 @@ def _symm_mem_and_cuda_graph(rank):
         static_out = torch.empty_like(static_in)
         with torch.no_grad():
             for _ in range(3):
-                static_out.copy_(mgr.all_reduce(static_in, pg))
+                static_out.copy_(mgr.all_reduce_forward(static_in, pg))
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                static_out.copy_(mgr.all_reduce(static_in, pg))
+                static_out.copy_(mgr.all_reduce_forward(static_in, pg))
             static_in.fill_(float((rank + 1) * 3))
             graph.replay()
             torch.cuda.synchronize()
             torch.testing.assert_close(static_out, torch.full_like(static_out, total * 3.0))
 
         # torch.compile(fullgraph=True) via `transformers::symm_mem_all_reduce`
-        compiled = torch.compile(lambda t: mgr.all_reduce(t, pg), fullgraph=True)
+        compiled = torch.compile(lambda t: mgr.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
             x = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
             torch.testing.assert_close(compiled(x), torch.full_like(x, total))
@@ -361,7 +361,7 @@ class TestCommsManager(TestCasePlus):
         self.assertFalse(getattr(nonlinear_moe, "_comms_reduce_once_installed", False))
 
     def test_collectives_train_and_inference(self):
-        """Baseline all_reduce, all_reduce_backward, all_to_all, and all_gather match single-rank math."""
+        """Baseline all_reduce_forward, all_reduce_backward, all_to_all, and all_gather match single-rank math."""
         run_distributed(world_size=2, backend="gloo")(_collectives_train_and_inference)()
 
     def test_compile_fullgraph_train_and_inference(self):

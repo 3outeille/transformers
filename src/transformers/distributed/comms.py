@@ -236,19 +236,20 @@ class CommsManager:
         if dist.get_world_size(group) <= 1 or any(group in g for g in self._deferred_groups):
             return tensor
 
-        is_compiling = torch.compiler.is_compiling()
         if torch.is_grad_enabled() and tensor.requires_grad:
-            return _AllReduceForward.apply(tensor, group.group_name if is_compiling else group)
+            target = group.group_name if torch.compiler.is_compiling() else group
+            return _AllReduceForward.apply(tensor, target)
 
         if self._fast_kernels["all_reduce_forward"]:
-            if is_compiling:
+            if torch.compiler.is_compiling():
                 # Route through one opaque custom op so any registered kernel compiles cleanly with dynamic shapes.
                 return torch.ops.transformers.fast_all_reduce(tensor, group.group_name)
             out = self._try_fast_kernel("all_reduce_forward", tensor, group)
             if out is not None:
                 return out
 
-        return _all_reduce_op(tensor, group.group_name if is_compiling else group)
+        target = group.group_name if torch.compiler.is_compiling() else group
+        return _all_reduce_op(tensor, target)
 
     def all_reduce_backward(self, tensor: torch.Tensor, group) -> torch.Tensor:
         """No-op in forward and at inference; sums partial input gradients across group during backward."""

@@ -158,7 +158,7 @@ def _overrides_and_teardown(rank):
     torch.testing.assert_close(large, torch.full_like(large, world_size))
 
     mgr.destroy()
-    assert torn_down and not mgr._overrides
+    assert torn_down and not mgr._fast_kernels
 
 
 def _moe_coalescing_with_bias_and_gate(rank):

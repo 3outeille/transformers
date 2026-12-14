@@ -50,6 +50,11 @@ _COALESCABLE_MOE_CHILDREN = frozenset(
 if is_torch_distributed_available():
 
     def _all_reduce_op(tensor: torch.Tensor, group) -> torch.Tensor:
+        """Sum `tensor` across `group`, in place, accepting either a `ProcessGroup` or a group name.
+
+        Under `torch.compile` callers pass `group.group_name` so Dynamo/AOTAutograd trace functional collectives;
+        in eager mode they pass the `ProcessGroup` for the low-overhead in-place `dist.all_reduce`.
+        """
         if isinstance(group, str):
             return funcol.wait_tensor(funcol.all_reduce(tensor, "sum", group))
         if not tensor.is_contiguous():
@@ -107,19 +112,21 @@ class CommsManager:
     """
 
     def __init__(self):
-        self._overrides: dict[str, list[Callable]] = defaultdict(list)
+        self._fast_kernels: dict[str, list[Callable]] = defaultdict(list)
         self._teardowns: list[Callable[[], None]] = []
         self._deferred_groups: list[tuple] = []
 
     def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:
-        self._overrides[op_name].append(fn)
+        """Register an optional fast kernel for `op_name`; returning `None` from it means "not eligible, so fall back
+        to `torch.distributed`". `teardown` runs once from `destroy()` to release the kernel's resources."""
+        self._fast_kernels[op_name].append(fn)
         if teardown is not None and teardown not in self._teardowns:
             self._teardowns.append(teardown)
 
     def destroy(self) -> None:
         for teardown in self._teardowns:
             teardown()
-        self._overrides.clear()
+        self._fast_kernels.clear()
         self._teardowns.clear()
         self._deferred_groups.clear()
 
@@ -171,18 +178,24 @@ class CommsManager:
             module.forward = wrapped_forward
             module._comms_reduce_once_installed = True
 
-    def _try_override(self, op_name: str, *args) -> torch.Tensor | None:
-        for fn in self._overrides[op_name]:
+    def _try_fast_kernel(self, op_name: str, *args) -> torch.Tensor | None:
+        """Return the first fast kernel's result, or `None` if every kernel declines the call.
+
+        Optional kernels (NVLink SymmMem, FlashInfer MNNVL) decline whenever their specialization does not apply —
+        training, oversized prefill, CPU tensors — so the caller cleanly falls back to `torch.distributed`.
+        """
+        for fn in self._fast_kernels[op_name]:
             out = fn(*args)
             if out is not None:
                 return out
         return None
 
     def all_reduce_forward(self, tensor: torch.Tensor, group) -> torch.Tensor:
+        """Sum partial activations across `group` (identity backward in training; supports MoE coalescing and fast kernels at inference)."""
         if dist.get_world_size(group) <= 1 or any(group in g for g in self._deferred_groups):
             return tensor
 
-        out = self._try_override("all_reduce_forward", tensor, group)
+        out = self._try_fast_kernel("all_reduce_forward", tensor, group)
         if out is not None:
             return out
 
@@ -192,6 +205,7 @@ class CommsManager:
         return _all_reduce_op(tensor, target)
 
     def all_reduce_backward(self, tensor: torch.Tensor, group) -> torch.Tensor:
+        """No-op in forward and at inference; sums partial input gradients across `group` during backward."""
         if dist.get_world_size(group) <= 1 or not (torch.is_grad_enabled() and tensor.requires_grad):
             return tensor
         target = group.group_name if torch.compiler.is_compiling() else group
@@ -204,10 +218,11 @@ class CommsManager:
         input_splits: list[int],
         group,
     ) -> torch.Tensor:
+        """Exchange variable-sized token splits across `group`, always returning a waited tensor safe for custom kernels."""
         if dist.get_world_size(group) <= 1:
             return tensor
 
-        out = self._try_override("all_to_all", tensor, output_splits, input_splits, group)
+        out = self._try_fast_kernel("all_to_all", tensor, output_splits, input_splits, group)
         if out is not None:
             return out
 
@@ -222,11 +237,12 @@ class CommsManager:
         return out
 
     def all_gather(self, tensor: torch.Tensor, group) -> torch.Tensor:
+        """Gather equal-sized slices from every rank in `group` along dim 0."""
         world_size = dist.get_world_size(group)
         if world_size <= 1:
             return tensor
 
-        out = self._try_override("all_gather", tensor, group)
+        out = self._try_fast_kernel("all_gather", tensor, group)
         if out is not None:
             return out
 
@@ -288,11 +304,13 @@ class SymmMemAllReduce:
             or torch.is_grad_enabled()
             or not tensor.is_cuda
             or tensor.dtype not in _SYMM_MEM_DTYPES
+            # This workspace is bound to `self.group_name`, so it cannot serve a different group instance.
             or group is not self.group
         ):
             return None
 
         if torch.compiler.is_compiling():
+            # Route through a custom op so Dynamo never inspects `.nbytes` on symbolic FakeTensors.
             return torch.ops.transformers.symm_mem_all_reduce(tensor, self.group_name)
 
         if tensor.nbytes == 0 or tensor.nbytes > self.max_bytes:

@@ -13,6 +13,7 @@
 # limitations under the License.
 import contextlib
 import tempfile
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -544,11 +545,20 @@ class TestCommsManager(TestCasePlus):
 
     def test_distributed_config_validates_tp_all_reduce_implementation(self):
         """Unknown names are accepted at config time (like `ep_implementation`, so custom kernels can be
-        registered afterwards) and rejected by `_configure_tp_all_reduce`."""
+        registered afterwards) and rejected by `configure()`."""
         cfg = DistributedConfig(tp_size=2, tp_all_reduce_implementation="invalid")
         self.assertEqual(cfg.tp_all_reduce_implementation, "invalid")
-        with self.assertRaises(ValueError):
-            comms_manager._configure_tp_all_reduce(nn.Linear(4, 4), tp_group=None, implementation="invalid")
+
+        class _DummyMeshManager:
+            def get_mesh(self, _name):
+                return self
+
+            def get_group(self):
+                return None
+
+        with patch("torch.distributed.is_initialized", return_value=True):
+            with self.assertRaises(ValueError):
+                comms_manager.configure(nn.Linear(4, 4), _DummyMeshManager(), cfg)
 
     @require_torch_multi_gpu
     def test_distributed_config_symm_mem_auto_registration(self):

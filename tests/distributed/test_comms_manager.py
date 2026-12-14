@@ -184,8 +184,17 @@ def _moe_coalescing_with_bias_and_gate(rank):
         down_proj.weight.to_local().copy_(ref_shared.weight[:, rank * chunk : (rank + 1) * chunk])
         down_proj.bias.to_local().copy_(ref_shared.bias)
     style.install_forward(down_proj, tp_mesh)
+    down_proj._is_hooked = True
 
     class MoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = gate
+            self.experts = nn.Module()
+            self.experts._is_hooked = True  # routed experts all-reduce on EP
+            self.shared_experts = nn.Module()
+            self.shared_experts.down_proj = down_proj
+
         def forward(self, h):
             routed = comms_manager.all_reduce(h @ routed_weights[rank], ep_mesh.get_group())
             shared = F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
@@ -199,16 +208,21 @@ def _moe_coalescing_with_bias_and_gate(rank):
         torch.testing.assert_close(unfused, ref_out, atol=1e-5, rtol=1e-5)
 
         calls[0] = 0
-        comms_manager.reduce_once(
-            moe,
-            tp_mesh.get_group(),
-            defer_groups=(tp_mesh.get_group(), ep_mesh.get_group()),
-            only_when=lambda: not torch.is_grad_enabled(),
+        comms_manager._install_moe_coalescing(
+            moe, tp_mesh.get_group(), defer_groups=(tp_mesh.get_group(), ep_mesh.get_group())
         )
         with torch.no_grad():
             coalesced = moe(x)
         assert calls[0] == 1  # ep_group + tp_group collapsed to 1 AR, preserving 1x bias
         torch.testing.assert_close(coalesced, ref_out, atol=1e-5, rtol=1e-5)
+
+        # Idempotent: a second install leaves the already-wrapped forward untouched
+        wrapped_forward = moe.forward
+        comms_manager._install_moe_coalescing(
+            moe, tp_mesh.get_group(), defer_groups=(tp_mesh.get_group(), ep_mesh.get_group())
+        )
+        assert moe.forward is wrapped_forward
+        assert moe._comms_reduce_once_installed is True
 
 
 def _reduce_once_under_compile(rank):
@@ -216,6 +230,14 @@ def _reduce_once_under_compile(rank):
     tp_mesh, ep_mesh = _same_rank_tp_ep_meshes()
 
     class SiblingARBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = nn.Module()
+            self.experts._is_hooked = True  # routed experts all-reduce on EP
+            self.shared_experts = nn.Module()
+            self.shared_experts.down_proj = nn.Identity()
+            self.shared_experts.down_proj._is_hooked = True
+
         def forward(self, a, b):
             return comms_manager.all_reduce(a, ep_mesh.get_group()).view(2, 4, 8) + comms_manager.all_reduce(
                 b, tp_mesh.get_group()
@@ -227,11 +249,8 @@ def _reduce_once_under_compile(rank):
     with torch.no_grad():
         ref = block(a.clone(), b.clone())
 
-    comms_manager.reduce_once(
-        block,
-        tp_mesh.get_group(),
-        defer_groups=(tp_mesh.get_group(), ep_mesh.get_group()),
-        only_when=lambda: not torch.is_grad_enabled(),
+    comms_manager._install_moe_coalescing(
+        block, tp_mesh.get_group(), defer_groups=(tp_mesh.get_group(), ep_mesh.get_group())
     )
 
     ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
@@ -354,11 +373,11 @@ class TestCommsManager(TestCasePlus):
         run_distributed(world_size=2, backend="gloo")(_overrides_and_teardown)()
 
     def test_moe_coalescing_with_bias_and_gate(self):
-        """`reduce_once` collapses TP + EP sibling all-reduces to 1 while preserving rank-0 bias and sigmoid gating."""
+        """`_install_moe_coalescing` collapses TP + EP sibling all-reduces to 1 while preserving rank-0 bias and sigmoid gating."""
         run_distributed(world_size=2, backend="gloo")(_moe_coalescing_with_bias_and_gate)()
 
     def test_reduce_once_under_compile(self):
-        """Dynamo traces `reduce_once` directly and emits a single `_c10d_functional.all_reduce` node."""
+        """Dynamo traces MoE coalescing directly and emits a single `_c10d_functional.all_reduce` node."""
         run_distributed(world_size=2, backend="gloo")(_reduce_once_under_compile)()
 
     @require_torch_multi_gpu

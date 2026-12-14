@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -102,7 +101,7 @@ class CommsManager:
     """Single owner for distributed collectives across TP, EP, eager mode, CUDA graphs, and `torch.compile`.
 
     - Parallel styles declare *what* to communicate (`all_reduce`, `all_reduce_backward`, `all_to_all`, `all_gather`).
-    - `configure()` wires MoE sibling all-reduce coalescing once after model sharding (`reduce_once`).
+    - `configure()` wires MoE sibling all-reduce coalescing once after model sharding.
     - `register()` plugs in optional fast-path kernels (e.g. `SymmMemAllReduce`); returning `None` falls through
       cleanly to the `torch.distributed` baseline (`_c10d_functional` for training/compile, in-place `dist.*` eager).
     """
@@ -140,9 +139,28 @@ class CommsManager:
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
                 self._install_moe_coalescing(model, tp_group, defer_groups=(tp_group, ep_group))
 
-    def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups=None) -> None:
+    def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups: tuple | None = None) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded."""
+        groups = defer_groups or (group,)
+
+        def _wrap(original_forward: Callable) -> Callable:
+            def wrapped_forward(*args, **kwargs):
+                if torch.is_grad_enabled():  # training keeps per-op collectives so autograd/recompute stay exact
+                    return original_forward(*args, **kwargs)
+                self._deferred_groups.append(groups)
+                try:
+                    output = original_forward(*args, **kwargs)
+                finally:
+                    self._deferred_groups.pop()
+                if isinstance(output, tuple):
+                    return (self.all_reduce(output[0], group), *output[1:])
+                return self.all_reduce(output, group)
+
+            return wrapped_forward
+
         for module in model.modules():
+            if getattr(module, "_comms_reduce_once_installed", False):
+                continue
             children = dict(module.named_children())
             experts = children.get("experts")
             shared = children.get("shared_experts") or children.get("shared_expert")
@@ -153,46 +171,8 @@ class CommsManager:
                 and getattr(getattr(shared, "down_proj", None), "_is_hooked", False)  # shared MLP all-reduces on TP
                 and not getattr(shared, "_is_hooked", False)  # shared container has no separate parallel style
             ):
-                self.reduce_once(
-                    module, group, defer_groups=defer_groups, only_when=lambda: not torch.is_grad_enabled()
-                )
-
-    @contextlib.contextmanager
-    def defer_all_reduce(self, *groups):
-        """Defer `all_reduce` calls on `groups` until context exit."""
-        self._deferred_groups.append(groups)
-        try:
-            yield
-        finally:
-            self._deferred_groups.pop()
-
-    def reduce_once(
-        self,
-        module: nn.Module,
-        group,
-        *,
-        defer_groups: tuple | None = None,
-        only_when: Callable[[], bool] | None = None,
-    ) -> nn.Module:
-        """Collapse inner sibling all-reduces on `group` into one reduce on exit (works in eager and `torch.compile`)."""
-        if getattr(module, "_comms_reduce_once_installed", False):
-            return module
-
-        original_forward = module.forward
-        groups = defer_groups or (group,)
-
-        def wrapped_forward(*args, **kwargs):
-            if only_when is not None and not only_when():
-                return original_forward(*args, **kwargs)
-            with self.defer_all_reduce(*groups):
-                output = original_forward(*args, **kwargs)
-            if isinstance(output, tuple):
-                return (self.all_reduce(output[0], group), *output[1:])
-            return self.all_reduce(output, group)
-
-        module.forward = wrapped_forward
-        module._comms_reduce_once_installed = True
-        return module
+                module.forward = _wrap(module.forward)
+                module._comms_reduce_once_installed = True
 
     def all_reduce(self, tensor: torch.Tensor, group) -> torch.Tensor:
         if dist.get_world_size(group) <= 1:

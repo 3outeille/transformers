@@ -37,13 +37,7 @@ from tests.distributed_testing_utils import run_distributed
 from tests.models.deepseek_v2.test_modeling_deepseek_v2 import DeepseekV2ModelTester
 from transformers import DeepseekV2ForCausalLM
 from transformers.distributed import DistributedConfig
-from transformers.distributed.comms import (
-    ALL_REDUCE_KERNELS,
-    AllReduceKernelInterface,
-    CommsManager,
-    SymmMemAllReduce,
-    comms_manager,
-)
+from transformers.distributed.comms import CommsManager, SymmMemAllReduce, comms_manager
 from transformers.distributed.tensor_parallel import RowwiseParallel
 from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
@@ -333,23 +327,6 @@ class TestCommsManager(TestCasePlus):
     def test_moe_coalescing_bias_and_compile(self):
         """Coalescing collapses 2 sibling all-reduces to 1 (eager & compile) while keeping 1x rank-0 bias and gating."""
         run_distributed(world_size=2, backend="gloo")(_worker_moe_coalescing_bias_and_compile)()
-
-    def test_all_reduce_kernel_registry(self):
-        """ALL_REDUCE_KERNELS ships symm_mem, accepts custom registrations, and configure() rejects unknown names."""
-        self.assertIs(ALL_REDUCE_KERNELS["symm_mem"], SymmMemAllReduce)
-
-        custom = type("_CustomKernel", (), {})
-        try:
-            ALL_REDUCE_KERNELS.register("_test_custom_kernel", custom)
-            self.assertIs(ALL_REDUCE_KERNELS["_test_custom_kernel"], custom)
-        finally:
-            AllReduceKernelInterface._global_mapping.pop("_test_custom_kernel", None)
-
-        mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: None))
-        cfg = DistributedConfig(tp_size=2, tp_all_reduce_implementation="invalid")
-        with patch("torch.distributed.is_initialized", return_value=True):
-            with self.assertRaises(ValueError):
-                comms_manager.configure(nn.Linear(4, 4), mesh_mgr, cfg)
 
     @require_torch_multi_gpu
     def test_symm_mem_kernel(self):

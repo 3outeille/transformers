@@ -109,11 +109,16 @@ class CommsManager:
         self._fast_kernels: dict[str, list[Callable]] = defaultdict(list)
         self._teardowns: list[Callable[[], None]] = []
         self._deferred_groups: list[tuple] = []
+        # Maps group_name -> ProcessGroup so the opaque torch.compile custom op can recover the group at runtime.
+        self._process_groups_by_name: dict[str, object] = {}
 
     def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:
         """Register an optional fast kernel for op_name; returning None from it means "not eligible, so fall back
         to torch.distributed". teardown runs once from destroy() to release the kernel's resources."""
         self._fast_kernels[op_name].append(fn)
+        group = getattr(fn, "group", None)
+        if group is not None:
+            self._process_groups_by_name[group.group_name] = group
         if teardown is not None and teardown not in self._teardowns:
             self._teardowns.append(teardown)
 
@@ -123,6 +128,7 @@ class CommsManager:
         self._fast_kernels.clear()
         self._teardowns.clear()
         self._deferred_groups.clear()
+        self._process_groups_by_name.clear()
 
     def configure(
         self,
@@ -230,14 +236,19 @@ class CommsManager:
         if dist.get_world_size(group) <= 1 or any(group in g for g in self._deferred_groups):
             return tensor
 
-        out = self._try_fast_kernel("all_reduce_forward", tensor, group)
-        if out is not None:
-            return out
-
-        target = group.group_name if torch.compiler.is_compiling() else group
+        is_compiling = torch.compiler.is_compiling()
         if torch.is_grad_enabled() and tensor.requires_grad:
-            return _AllReduceForward.apply(tensor, target)
-        return _all_reduce_op(tensor, target)
+            return _AllReduceForward.apply(tensor, group.group_name if is_compiling else group)
+
+        if self._fast_kernels["all_reduce_forward"]:
+            if is_compiling:
+                # Route through one opaque custom op so any registered kernel compiles cleanly with dynamic shapes.
+                return torch.ops.transformers.fast_all_reduce(tensor, group.group_name)
+            out = self._try_fast_kernel("all_reduce_forward", tensor, group)
+            if out is not None:
+                return out
+
+        return _all_reduce_op(tensor, group.group_name if is_compiling else group)
 
     def all_reduce_backward(self, tensor: torch.Tensor, group) -> torch.Tensor:
         """No-op in forward and at inference; sums partial input gradients across group during backward."""
@@ -295,6 +306,27 @@ class CommsManager:
 comms_manager = CommsManager()
 
 
+if is_torch_available():
+
+    @torch.library.custom_op("transformers::fast_all_reduce", mutates_args=())
+    def _fast_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+        """Opaque torch.compile entry point for fast all-reduce kernels registered on comms_manager.
+
+        Keeps dynamic size checks and in-place workspace mutations out of the FX graph, so one compiled
+        graph handles both small decode tensors (fast kernel) and large prefills (torch.distributed fallback).
+        """
+        group = comms_manager._process_groups_by_name.get(group_name)
+        if group is not None:
+            out = comms_manager._try_fast_kernel("all_reduce_forward", tensor, group)
+            if out is not None:
+                return out
+        return _all_reduce_op(tensor.clone(), group if group is not None else group_name)
+
+    @_fast_all_reduce_op.register_fake
+    def _(tensor, group_name):
+        return torch.empty_like(tensor)
+
+
 # ---------------------------------------------------------------------------
 # 3. Fast-path inference all-reduce kernels & registry
 # ---------------------------------------------------------------------------
@@ -307,9 +339,6 @@ class SymmMemAllReduce:
 
     Wired by CommsManager.configure when DistributedConfig.tp_all_reduce_implementation == "symm_mem".
     """
-
-    # Indexed by group_name so the torch.library custom op (which only accepts primitive args) can look up self.
-    _active: dict[str, SymmMemAllReduce] = {}
 
     def __init__(
         self,
@@ -337,15 +366,6 @@ class SymmMemAllReduce:
             if handle.multicast_ptr
             else torch.ops.symm_mem.two_shot_all_reduce_
         )
-        self._active[self.group_name] = self
-
-    def _try_run(self, tensor: torch.Tensor) -> torch.Tensor | None:
-        if self._buffer is None or not (0 < tensor.nbytes <= self.max_bytes):
-            return None
-        buf = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
-        buf.copy_(tensor)
-        self._op(buf, "sum", self.group_name)
-        return buf.clone()
 
     def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
         if (
@@ -355,41 +375,17 @@ class SymmMemAllReduce:
             or tensor.dtype not in _SYMM_MEM_DTYPES
             # Workspace is bound to self.group_name, so it cannot serve a different group instance.
             or group is not self.group
+            or not (0 < tensor.nbytes <= self.max_bytes)
         ):
             return None
 
-        if torch.compiler.is_compiling():
-            # Route through a custom op so Dynamo never inspects .nbytes on symbolic FakeTensors.
-            return torch.ops.transformers.symm_mem_all_reduce(tensor, self.group_name)
-
-        return self._try_run(tensor)
+        buf = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
+        buf.copy_(tensor)
+        self._op(buf, "sum", self.group_name)
+        return buf.clone()
 
     def destroy(self) -> None:
-        self._active.pop(self.group_name, None)
         self._buffer = None
-
-
-if is_torch_available():
-
-    @torch.library.custom_op("transformers::symm_mem_all_reduce", mutates_args=())
-    def _symm_mem_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-        """Opaque torch.compile entry point for SymmMemAllReduce.
-
-        Keeps the dynamic size check (nbytes <= max_bytes) and in-place mutation of the persistent
-        symmetric-memory buffer out of the FX graph, so one compiled graph handles both small decode
-        tensors (SymmMem) and large prefills (runtime fallback to torch.distributed).
-        """
-        kernel = SymmMemAllReduce._active.get(group_name)
-        out = kernel._try_run(tensor) if kernel is not None else None
-        if out is not None:
-            return out
-        # Tensor exceeds max_bytes (or kernel was destroyed): fall back to torch.distributed.
-        target = kernel.group if kernel is not None else group_name
-        return _all_reduce_op(tensor.clone(), target)
-
-    @_symm_mem_all_reduce_op.register_fake
-    def _(tensor, group_name):
-        return torch.empty_like(tensor)
 
 
 class AllReduceKernelInterface(GeneralInterface):

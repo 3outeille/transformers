@@ -262,20 +262,20 @@ def _reduce_once_under_compile(rank):
 def _symm_mem_and_cuda_graph(rank):
     torch.cuda.set_device(rank)
     pg, dev, total = dist.group.WORLD, torch.device(f"cuda:{rank}"), _rank_sum()
-    mgr = CommsManager()
+    comms_manager.destroy()
     symm = SymmMemAllReduce(pg, max_bytes=64 * 1024, device=dev)
-    mgr.register("all_reduce_forward", symm, teardown=symm.destroy)
+    comms_manager.register("all_reduce_forward", symm, teardown=symm.destroy)
 
     try:
         # Small tensor -> SymmMem; large tensor (> 64 KiB) -> NCCL fallback
         with torch.no_grad():
             for shape in ((4, 1024), (64, 1024)):
                 t = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
-                torch.testing.assert_close(mgr.all_reduce_forward(t, pg), torch.full_like(t, total))
+                torch.testing.assert_close(comms_manager.all_reduce_forward(t, pg), torch.full_like(t, total))
 
         # Training -> declines SymmMem, preserves autograd
         trn = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev, requires_grad=True)
-        out = mgr.all_reduce_forward(trn, pg)
+        out = comms_manager.all_reduce_forward(trn, pg)
         torch.testing.assert_close(out, torch.full_like(trn, total))
         out.sum().backward()
         torch.testing.assert_close(trn.grad, torch.ones_like(trn))
@@ -285,23 +285,24 @@ def _symm_mem_and_cuda_graph(rank):
         static_out = torch.empty_like(static_in)
         with torch.no_grad():
             for _ in range(3):
-                static_out.copy_(mgr.all_reduce_forward(static_in, pg))
+                static_out.copy_(comms_manager.all_reduce_forward(static_in, pg))
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                static_out.copy_(mgr.all_reduce_forward(static_in, pg))
+                static_out.copy_(comms_manager.all_reduce_forward(static_in, pg))
             static_in.fill_(float((rank + 1) * 3))
             graph.replay()
             torch.cuda.synchronize()
             torch.testing.assert_close(static_out, torch.full_like(static_out, total * 3.0))
 
-        # torch.compile(fullgraph=True) via `transformers::symm_mem_all_reduce`
-        compiled = torch.compile(lambda t: mgr.all_reduce_forward(t, pg), fullgraph=True)
+        # torch.compile(fullgraph=True) via `transformers::fast_all_reduce` (both fast path and large fallback)
+        compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
-            x = torch.full((4, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)
-            torch.testing.assert_close(compiled(x), torch.full_like(x, total))
+            for shape in ((4, 1024), (64, 1024)):
+                x = torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev)
+                torch.testing.assert_close(compiled(x), torch.full_like(x, total))
     finally:
-        mgr.destroy()
+        comms_manager.destroy()
 
 
 def _deepseek_v2_end_to_end(rank, model_dir):

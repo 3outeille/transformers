@@ -59,52 +59,34 @@ def _worker_collectives_and_overrides(rank):
     expected_sum = float(sum(range(1, world_size + 1)))
     mgr = CommsManager()
 
-    # 1. Forward + backward collectives trace cleanly under torch.compile(fullgraph=True)
-    #    for both inference (no_grad) and training (autograd).
-    def collective_step(x):
-        x = mgr.all_reduce_backward(x, pg)
-        return mgr.all_reduce_forward(x * float(rank + 1), pg)
-
-    compiled = torch.compile(collective_step, fullgraph=True)
-
+    # 1. Forward + backward collectives trace cleanly under torch.compile(fullgraph=True).
+    compiled = torch.compile(
+        lambda x: mgr.all_reduce_forward(mgr.all_reduce_backward(x, pg) * float(rank + 1), pg),
+        fullgraph=True,
+    )
     with torch.no_grad():
         torch.testing.assert_close(compiled(torch.ones((2, 4))), torch.full((2, 4), expected_sum))
+    x = torch.ones((2, 4), requires_grad=True)
+    y = compiled(x)
+    y.sum().backward()
+    torch.testing.assert_close(y, torch.full_like(y, expected_sum))
+    torch.testing.assert_close(x.grad, torch.full_like(x, expected_sum))
 
-    x_train = torch.ones((2, 4), requires_grad=True)
-    y_train = compiled(x_train)
-    y_train.sum().backward()
-    torch.testing.assert_close(y_train, torch.full_like(y_train, expected_sum))
-    torch.testing.assert_close(x_train.grad, torch.full_like(x_train, expected_sum))
-
-    # 2. Fast-kernel overrides intercept eligible tensors, return None to fall back to
-    #    torch.distributed, and release resources on destroy().
-    hits = 0
-    torn_down = False
-
-    def small_only_kernel(tensor, group):
-        nonlocal hits
-        if tensor.numel() > 16:
-            return None
-        hits += 1
-        out = tensor.clone()
-        dist.all_reduce(out, group=group)
-        return out + 100.0
-
-    def teardown():
-        nonlocal torn_down
-        torn_down = True
-
-    mgr.register("all_reduce_forward", small_only_kernel, teardown=teardown)
+    # 2. Fast-kernel overrides intercept eligible calls, return None to fall back, and run teardown on destroy().
+    torn_down = []
+    mgr.register(
+        "all_reduce_forward",
+        lambda t, _g: t * 100.0 if t.numel() <= 16 else None,
+        teardown=lambda: torn_down.append(True),
+    )
     with torch.no_grad():
-        small = mgr.all_reduce_forward(torch.ones((2, 4)), pg)
-        large = mgr.all_reduce_forward(torch.ones((8, 8)), pg)
-
-    assert hits == 1
-    torch.testing.assert_close(small, torch.full_like(small, float(world_size) + 100.0))
-    torch.testing.assert_close(large, torch.full_like(large, float(world_size)))
+        torch.testing.assert_close(mgr.all_reduce_forward(torch.ones((2, 4)), pg), torch.full((2, 4), 100.0))
+        torch.testing.assert_close(
+            mgr.all_reduce_forward(torch.ones((8, 8)), pg), torch.full((8, 8), float(world_size))
+        )
 
     mgr.destroy()
-    assert torn_down and not mgr._fast_kernels
+    assert torn_down == [True] and not mgr._fast_kernels
 
 
 def _worker_moe_coalescing_bias_and_compile(rank):

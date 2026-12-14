@@ -142,47 +142,49 @@ class CommsManager:
     def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups: tuple | None = None) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded."""
         groups = defer_groups or (group,)
+        for module in model.modules():
+            children = module._modules
+            experts = children.get("experts")
+            shared = children.get("shared_experts") or children.get("shared_expert")
+            if not (
+                not getattr(module, "_comms_reduce_once_installed", False)
+                and children
+                and children.keys() <= _COALESCABLE_MOE_CHILDREN  # no post-combine norm, e.g. post_mlp_layernorm
+                and getattr(experts, "_is_hooked", False)  # routed experts all-reduce on EP
+                and getattr(getattr(shared, "down_proj", None), "_is_hooked", False)  # shared MLP all-reduces on TP
+                and not getattr(shared, "_is_hooked", False)  # shared container has no separate parallel style
+            ):
+                continue
 
-        def _wrap(original_forward: Callable) -> Callable:
-            def wrapped_forward(*args, **kwargs):
+            def wrapped_forward(*args, _orig=module.forward, **kwargs):
                 if torch.is_grad_enabled():  # training keeps per-op collectives so autograd/recompute stay exact
-                    return original_forward(*args, **kwargs)
+                    return _orig(*args, **kwargs)
                 self._deferred_groups.append(groups)
                 try:
-                    output = original_forward(*args, **kwargs)
+                    output = _orig(*args, **kwargs)
                 finally:
                     self._deferred_groups.pop()
                 if isinstance(output, tuple):
                     return (self.all_reduce_forward(output[0], group), *output[1:])
                 return self.all_reduce_forward(output, group)
 
-            return wrapped_forward
+            module.forward = wrapped_forward
+            module._comms_reduce_once_installed = True
 
-        for module in model.modules():
-            if getattr(module, "_comms_reduce_once_installed", False):
-                continue
-            children = dict(module.named_children())
-            experts = children.get("experts")
-            shared = children.get("shared_experts") or children.get("shared_expert")
-            if (
-                children
-                and children.keys() <= _COALESCABLE_MOE_CHILDREN  # no post-combine norm, e.g. post_mlp_layernorm
-                and getattr(experts, "_is_hooked", False)  # routed experts all-reduce on EP
-                and getattr(getattr(shared, "down_proj", None), "_is_hooked", False)  # shared MLP all-reduces on TP
-                and not getattr(shared, "_is_hooked", False)  # shared container has no separate parallel style
-            ):
-                module.forward = _wrap(module.forward)
-                module._comms_reduce_once_installed = True
+    def _try_override(self, op_name: str, *args) -> torch.Tensor | None:
+        for fn in self._overrides[op_name]:
+            out = fn(*args)
+            if out is not None:
+                return out
+        return None
 
     def all_reduce_forward(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        if dist.get_world_size(group) <= 1:
-            return tensor
-        if self._deferred_groups and any(group in groups for groups in self._deferred_groups):
+        if dist.get_world_size(group) <= 1 or any(group in g for g in self._deferred_groups):
             return tensor
 
-        for fn in self._overrides["all_reduce_forward"]:
-            if (out := fn(tensor, group)) is not None:
-                return out
+        out = self._try_override("all_reduce_forward", tensor, group)
+        if out is not None:
+            return out
 
         target = group.group_name if torch.compiler.is_compiling() else group
         if torch.is_grad_enabled() and tensor.requires_grad:
@@ -205,15 +207,13 @@ class CommsManager:
         if dist.get_world_size(group) <= 1:
             return tensor
 
-        for fn in self._overrides["all_to_all"]:
-            if (out := fn(tensor, output_splits, input_splits, group)) is not None:
-                return out
+        out = self._try_override("all_to_all", tensor, output_splits, input_splits, group)
+        if out is not None:
+            return out
 
         if torch.is_grad_enabled() and tensor.requires_grad:
             out = funcol.all_to_all_single_autograd(tensor, output_splits, input_splits, group)
-            if is_torch_greater_or_equal("2.11"):
-                return funcol.wait_tensor(out)
-            return _WaitTensor.apply(out)
+            return funcol.wait_tensor(out) if is_torch_greater_or_equal("2.11") else _WaitTensor.apply(out)
         if torch.compiler.is_compiling():
             return funcol.wait_tensor(funcol.all_to_all_single(tensor, output_splits, input_splits, group))
 
@@ -226,12 +226,12 @@ class CommsManager:
         if world_size <= 1:
             return tensor
 
-        for fn in self._overrides["all_gather"]:
-            if (out := fn(tensor, group)) is not None:
-                return out
+        out = self._try_override("all_gather", tensor, group)
+        if out is not None:
+            return out
 
         contiguous = tensor.contiguous()
-        if torch.compiler.is_compiling() or (torch.is_grad_enabled() and tensor.requires_grad):
+        if torch.compiler.is_compiling():
             return funcol.wait_tensor(funcol.all_gather_tensor(contiguous, gather_dim=0, group=group))
 
         out = contiguous.new_empty(world_size * contiguous.shape[0], *contiguous.shape[1:])

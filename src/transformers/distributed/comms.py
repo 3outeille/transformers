@@ -145,17 +145,17 @@ class CommsManager:
             tp_group = mesh_manager.get_mesh("tp").get_group()
             ep_group = mesh_manager.get_mesh("ep").get_group()
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
-                self._install_moe_coalescing(model, tp_group, defer_groups=(tp_group, ep_group))
+                self._install_moe_coalescing(model, tp_group, ep_group)
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
         """True when module linearly sums EP-sharded experts and TP-sharded shared_experts.
 
-                Each check guards against a silent wrong-output bug:
-                - is_linear_moe: requires no post-combine non-linearity inside the block (e.g. AXK1MoE.post_mlp_layernorm).
-                - is_both_sharded: both branches must output partial sums; models with replicated shared_experts (e.g.
-        deepseek_v4, afmoe) would otherwise be scaled by world_size.
-                - has_no_outer_hook: skips blocks or shared_experts containers that already have their own parallel style
-                  (e.g. inkling hooking shared_experts directly, or a custom tp_plan on mlp).
+        Each check guards against a silent wrong-output bug:
+        - is_linear_moe: requires no post-combine non-linearity inside the block (e.g. AXK1MoE.post_mlp_layernorm).
+        - is_both_sharded: both branches must output partial sums; models with replicated shared_experts (e.g.
+          deepseek_v4, afmoe) would otherwise be scaled by world_size.
+        - has_no_outer_hook: skips blocks or shared_experts containers that already have their own parallel style
+          (e.g. inkling hooking shared_experts directly, or a custom tp_plan on mlp).
         """
         children = module._modules
         experts = children.get("experts")
@@ -167,7 +167,7 @@ class CommsManager:
         has_no_outer_hook = not getattr(module, "_is_hooked", False) and not getattr(shared, "_is_hooked", False)
         return is_linear_moe and is_both_sharded and has_no_outer_hook
 
-    def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups: tuple | None = None) -> None:
+    def _install_moe_coalescing(self, model: nn.Module, tp_group, ep_group) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded.
 
         Under tp_size == ep_size > 1, addition is linear so two inner all-reduces collapse into one on block exit:
@@ -183,12 +183,13 @@ class CommsManager:
                         ├──► (+) ──► RMSNorm ──► AR      WRONG: AR(RMSNorm(a + b)) != RMSNorm(AR(a + b))
               shared  ──┘
         """
-        groups = defer_groups or (group,)
+        groups = (tp_group, ep_group)
         for module in model.modules():
             if self._is_coalescable_moe(module):
 
                 def wrapped_forward(*args, original_forward=module.forward, **kwargs):
-                    if torch.is_grad_enabled():  # training keeps per-op collectives so autograd/recompute stay exact
+                    # Training keeps per-op collectives so autograd/recompute stay exact.
+                    if torch.is_grad_enabled():
                         return original_forward(*args, **kwargs)
                     self._deferred_groups.append(groups)
                     try:
@@ -197,8 +198,8 @@ class CommsManager:
                         self._deferred_groups.pop()
                     # Some MoE blocks return (hidden_states, router_logits): only hidden_states is partial; router_logits is replicated.
                     if isinstance(output, tuple):
-                        return (self.all_reduce_forward(output[0], group), *output[1:])
-                    return self.all_reduce_forward(output, group)
+                        return (self.all_reduce_forward(output[0], tp_group), *output[1:])
+                    return self.all_reduce_forward(output, tp_group)
 
                 module.forward = wrapped_forward
 

@@ -211,9 +211,7 @@ def _moe_coalescing_with_bias_and_gate(rank):
         torch.testing.assert_close(unfused, ref_out, atol=1e-5, rtol=1e-5)
 
         calls[0] = 0
-        comms_manager._install_moe_coalescing(
-            moe, tp_mesh.get_group(), defer_groups=(tp_mesh.get_group(), ep_mesh.get_group())
-        )
+        comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
         with torch.no_grad():
             coalesced = moe(x)
         assert calls[0] == 1  # ep_group + tp_group collapsed to 1 AR, preserving 1x bias
@@ -244,9 +242,7 @@ def _reduce_once_under_compile(rank):
     with torch.no_grad():
         ref = block(a.clone(), b.clone())
 
-    comms_manager._install_moe_coalescing(
-        block, tp_mesh.get_group(), defer_groups=(tp_mesh.get_group(), ep_mesh.get_group())
-    )
+    comms_manager._install_moe_coalescing(block, tp_mesh.get_group(), ep_mesh.get_group())
 
     ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
     ar_nodes = []
@@ -356,7 +352,7 @@ class TestCommsManager(TestCasePlus):
 
         orig_linear_fwd, orig_nonlinear_fwd = linear_moe.forward, nonlinear_moe.forward
         root = nn.ModuleDict({"linear": linear_moe, "nonlinear": nonlinear_moe})
-        mgr._install_moe_coalescing(root, object())
+        mgr._install_moe_coalescing(root, object(), object())
         # The wrapper is installed as an instance attribute on the linear block only
         self.assertIn("forward", linear_moe.__dict__)
         self.assertNotEqual(linear_moe.forward, orig_linear_fwd)

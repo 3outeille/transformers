@@ -50,20 +50,21 @@ _COALESCABLE_MOE_CHILDREN = frozenset(
 
 if is_torch_distributed_available():
 
+    def _all_reduce_op(tensor: torch.Tensor, group) -> torch.Tensor:
+        if isinstance(group, str):
+            out = torch.ops._c10d_functional.all_reduce(tensor, "sum", group)
+            return torch.ops._c10d_functional.wait_tensor(out)
+        if not tensor.is_contiguous():
+            tensor = tensor.contiguous()
+        dist.all_reduce(tensor, group=group)
+        return tensor
+
     class _AllReduceForward(torch.autograd.Function):
         """All-reduce sum in forward, identity in backward."""
 
         @staticmethod
-        def forward(ctx, tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-            if torch.compiler.is_compiling():
-                name = group_name if isinstance(group_name, str) else group_name.group_name
-                out = torch.ops._c10d_functional.all_reduce(tensor, "sum", name)
-                return torch.ops._c10d_functional.wait_tensor(out)
-            group = (
-                dist.distributed_c10d._resolve_process_group(group_name) if isinstance(group_name, str) else group_name
-            )
-            dist.all_reduce(tensor, group=group)
-            return tensor
+        def forward(ctx, tensor: torch.Tensor, group) -> torch.Tensor:
+            return _all_reduce_op(tensor, group)
 
         @staticmethod
         def backward(ctx, grad: torch.Tensor):
@@ -73,18 +74,13 @@ if is_torch_distributed_available():
         """Identity in forward, all-reduce sum in backward."""
 
         @staticmethod
-        def forward(ctx, tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-            ctx.group_name = group_name if isinstance(group_name, str) else group_name.group_name
+        def forward(ctx, tensor: torch.Tensor, group) -> torch.Tensor:
+            ctx.group = group
             return tensor
 
         @staticmethod
         def backward(ctx, grad: torch.Tensor):
-            grad = grad.contiguous()
-            if torch.compiler.is_compiling():
-                out = torch.ops._c10d_functional.all_reduce(grad, "sum", ctx.group_name)
-                return torch.ops._c10d_functional.wait_tensor(out), None
-            dist.all_reduce(grad, group=dist.distributed_c10d._resolve_process_group(ctx.group_name))
-            return grad, None
+            return _all_reduce_op(grad, ctx.group), None
 
     class _WaitTensor(torch.autograd.Function):
         """Wait on an async functional collective while preserving autograd on PyTorch < 2.11."""
@@ -231,19 +227,16 @@ class CommsManager:
             if (out := fn(tensor, group)) is not None:
                 return out
 
+        target = group.group_name if torch.compiler.is_compiling() else group
         if torch.is_grad_enabled() and tensor.requires_grad:
-            return _AllReduceForward.apply(tensor, group.group_name)
-        if not torch.compiler.is_compiling():
-            dist.all_reduce(tensor, group=group)
-            return tensor
-
-        out = torch.ops._c10d_functional.all_reduce(tensor, "sum", group.group_name)
-        return torch.ops._c10d_functional.wait_tensor(out)
+            return _AllReduceForward.apply(tensor, target)
+        return _all_reduce_op(tensor, target)
 
     def all_reduce_backward(self, tensor: torch.Tensor, group) -> torch.Tensor:
         if dist.get_world_size(group) <= 1 or not (torch.is_grad_enabled() and tensor.requires_grad):
             return tensor
-        return _AllReduceBackward.apply(tensor, group.group_name)
+        target = group.group_name if torch.compiler.is_compiling() else group
+        return _AllReduceBackward.apply(tensor, target)
 
     def all_to_all(
         self,
@@ -318,6 +311,8 @@ class SymmMemAllReduce:
         )
         self.device = device or torch.device("cuda", torch.cuda.current_device())
 
+        if not is_torch_greater_or_equal("2.11") and hasattr(symm_mem, "enable_symm_mem_for_group"):
+            symm_mem.enable_symm_mem_for_group(self.group_name)
         self._buffer = symm_mem.empty((self.max_bytes,), dtype=torch.uint8, device=self.device)
         handle = symm_mem.rendezvous(self._buffer, self.group_name)
         self._use_multimem = handle.multicast_ptr != 0
@@ -364,9 +359,9 @@ if is_torch_available():
         handler = _ACTIVE_SYMM_MEM.get(group_name)
         if handler is not None and handler._buffer is not None and 0 < tensor.nbytes <= handler.max_bytes:
             return handler._run_kernel(tensor, inplace=False)
-        out = tensor.clone()
-        dist.all_reduce(out, group=dist.distributed_c10d._resolve_process_group(group_name))
-        return out
+        if handler is not None:
+            return _all_reduce_op(tensor.clone(), handler.group)
+        return _all_reduce_op(tensor, group_name)
 
     @_symm_mem_all_reduce_op.register_fake
     def _(tensor, group_name):

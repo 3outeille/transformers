@@ -131,7 +131,14 @@ class CommsManager:
         custom kernels all fall back to torch.distributed when they do not apply. With "auto", the kernels registered
         in ALL_REDUCE_KERNELS are tried in registration order and the first one that instantiates wins.
         """
-        if implementation == "nccl" or not torch.cuda.is_available():
+        if implementation == "nccl":
+            return
+        if implementation != "auto" and implementation not in ALL_REDUCE_KERNELS:
+            raise ValueError(
+                f"Unknown tp_all_reduce_implementation {implementation!r}; "
+                f"available: {sorted({'auto', 'nccl'} | set(ALL_REDUCE_KERNELS))}."
+            )
+        if not torch.cuda.is_available():
             return
 
         device = torch.device("cuda", torch.cuda.current_device())
@@ -140,11 +147,6 @@ class CommsManager:
         dtype = getattr(model, "dtype", None) or torch.bfloat16
 
         if implementation != "auto":
-            if implementation not in ALL_REDUCE_KERNELS:
-                raise ValueError(
-                    f"Unknown tp_all_reduce_implementation {implementation!r}; "
-                    f"available: {sorted({'auto', 'nccl'} | set(ALL_REDUCE_KERNELS))}."
-                )
             kernel = ALL_REDUCE_KERNELS[implementation](tp_group, hidden_size=hidden_size, dtype=dtype, device=device)
             self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
             return

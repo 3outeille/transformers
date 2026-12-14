@@ -543,9 +543,12 @@ class TestCommsManager(TestCasePlus):
             run_distributed(world_size=2, backend="nccl")(_deepseek_v2_all_to_all_skips_coalescing)(tmpdir)
 
     def test_distributed_config_validates_tp_all_reduce_implementation(self):
-        """Invalid `tp_all_reduce_implementation` is rejected eagerly."""
+        """Unknown names are accepted at config time (like `ep_implementation`, so custom kernels can be
+        registered afterwards) and rejected by `_configure_tp_all_reduce`."""
+        cfg = DistributedConfig(tp_size=2, tp_all_reduce_implementation="invalid")
+        self.assertEqual(cfg.tp_all_reduce_implementation, "invalid")
         with self.assertRaises(ValueError):
-            DistributedConfig(tp_size=2, tp_all_reduce_implementation="invalid")
+            comms_manager._configure_tp_all_reduce(nn.Linear(4, 4), tp_group=None, implementation="invalid")
 
     @require_torch_multi_gpu
     def test_distributed_config_symm_mem_auto_registration(self):

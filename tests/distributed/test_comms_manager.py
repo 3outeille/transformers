@@ -11,17 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Executable specification for CommsManager:
-
-1. Collectives & overrides: traceable forward/backward collectives under torch.compile(fullgraph=True),
-   optional fast-kernel registration, None fallback to torch.distributed, and teardown on destroy().
-2. MoE coalescing: collapses sibling EP + TP all-reduces into one per linear MoE block (eager & compile),
-   preserving 1x rank-0 bias and gating, while skipping non-linear blocks, all_to_all, and MegaMoE.
-3. Fast inference kernels: ALL_REDUCE_KERNELS registry + SymmMemAllReduce (decode fast path, large-prefill
-   and training fallback, CUDA graph capture, and torch.compile via transformers::fast_all_reduce).
-4. End-to-end wiring: DeepseekV2ForCausalLM(TP=EP=2) via DistributedConfig matching single-GPU logits.
-"""
-
 import contextlib
 import tempfile
 from types import SimpleNamespace

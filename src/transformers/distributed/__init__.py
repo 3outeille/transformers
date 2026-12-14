@@ -29,6 +29,7 @@ _import_structure = {
         "ALL_REDUCE_KERNELS",
         "AllReduceKernelInterface",
         "CommsManager",
+        "FlashInferMNNVLAllReduce",
         "SymmMemAllReduce",
         "comms_manager",
     ],
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
         ALL_REDUCE_KERNELS,
         AllReduceKernelInterface,
         CommsManager,
+        FlashInferMNNVLAllReduce,
         SymmMemAllReduce,
         comms_manager,
     )

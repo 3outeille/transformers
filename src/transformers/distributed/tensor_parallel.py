@@ -293,12 +293,12 @@ class RowwiseParallel(TensorParallelLayer):
             and not output.requires_grad
         )
         if use_local_inference_path:
-            process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
+            tp_mesh = mesh if mesh.ndim == 1 else mesh["tp"]
             # Add bias on rank 0 before reducing so deferred/coalesced all-reduces still sum 1 * bias.
             bias = module._parameters.get("bias")
-            if bias is not None and dist.get_rank(process_group) == 0:
+            if bias is not None and tp_mesh.get_local_rank() == 0:
                 output = output + (bias.to_local() if isinstance(bias, DTensor) else bias)
-            output = comms_manager.all_reduce_forward(output, process_group)
+            output = comms_manager.all_reduce_forward(output, tp_mesh.get_group())
         else:
             # Dtensor tracks whether the result is partial, sharded, or replicated.
             if not isinstance(output, DTensor):

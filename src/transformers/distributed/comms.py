@@ -52,8 +52,7 @@ if is_torch_distributed_available():
 
     def _all_reduce_op(tensor: torch.Tensor, group) -> torch.Tensor:
         if isinstance(group, str):
-            out = torch.ops._c10d_functional.all_reduce(tensor, "sum", group)
-            return torch.ops._c10d_functional.wait_tensor(out)
+            return funcol.wait_tensor(funcol.all_reduce(tensor, "sum", group))
         if not tensor.is_contiguous():
             tensor = tensor.contiguous()
         dist.all_reduce(tensor, group=group)
@@ -255,11 +254,10 @@ class CommsManager:
         if torch.is_grad_enabled() and tensor.requires_grad:
             out = funcol.all_to_all_single_autograd(tensor, output_splits, input_splits, group)
             if is_torch_greater_or_equal("2.11"):
-                return torch.ops._c10d_functional.wait_tensor(out)
+                return funcol.wait_tensor(out)
             return _WaitTensor.apply(out)
         if torch.compiler.is_compiling():
-            out = torch.ops._c10d_functional.all_to_all_single(tensor, output_splits, input_splits, group.group_name)
-            return torch.ops._c10d_functional.wait_tensor(out)
+            return funcol.wait_tensor(funcol.all_to_all_single(tensor, output_splits, input_splits, group))
 
         out = tensor.new_empty(sum(output_splits), *tensor.shape[1:])
         dist.all_to_all_single(out, tensor.contiguous(), output_splits, input_splits, group=group)
@@ -276,10 +274,7 @@ class CommsManager:
 
         contiguous = tensor.contiguous()
         if torch.compiler.is_compiling() or (torch.is_grad_enabled() and tensor.requires_grad):
-            out = torch.ops._c10d_functional.all_gather_into_tensor(contiguous, world_size, group.group_name)
-            return torch.ops._c10d_functional.wait_tensor(out).reshape(
-                world_size * contiguous.shape[0], *contiguous.shape[1:]
-            )
+            return funcol.wait_tensor(funcol.all_gather_tensor(contiguous, gather_dim=0, group=group))
 
         out = contiguous.new_empty(world_size * contiguous.shape[0], *contiguous.shape[1:])
         dist.all_gather_into_tensor(out, contiguous, group=group)

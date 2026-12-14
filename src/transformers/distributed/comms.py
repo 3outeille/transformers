@@ -138,7 +138,7 @@ class CommsManager:
             return
 
         tp_group = mesh_manager.get_mesh("tp").get_group()
-        if distributed_config.ep_size > 1:
+        if distributed_config.ep_size > 1 and distributed_config.ep_implementation in ("auto", "all_reduce"):
             ep_group = mesh_manager.get_mesh("ep").get_group()
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
                 self._install_moe_coalescing(model, tp_group, ep_group)
@@ -170,9 +170,8 @@ class CommsManager:
             getattr(shared, "down_proj", None), "_is_hooked", False
         )
         has_no_outer_hook = not getattr(module, "_is_hooked", False) and not getattr(shared, "_is_hooked", False)
-        ep_implementation = getattr(experts, "_ep_implementation", None)
-        routed_is_partial = ep_implementation is None or ep_implementation.ends_with_all_reduce
-        return is_linear_moe and is_both_sharded and has_no_outer_hook and routed_is_partial
+        is_megamoe = getattr(getattr(experts, "config", None), "_experts_implementation", None) == "deepgemm_megamoe"
+        return is_linear_moe and is_both_sharded and has_no_outer_hook and not is_megamoe
 
     def _install_moe_coalescing(self, model: nn.Module, tp_group, ep_group) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded.

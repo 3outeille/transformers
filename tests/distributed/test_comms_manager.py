@@ -31,7 +31,6 @@ from transformers.distributed.comms import (
     SymmMemAllReduce,
     comms_manager,
 )
-from transformers.distributed.expert_parallel import AllReduceEP, AllToAllEP, MegaMoeEP
 from transformers.distributed.tensor_parallel import RowwiseParallel
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 from transformers.utils.import_utils import is_torch_distributed_available
@@ -413,33 +412,37 @@ class TestCommsManager(TestCasePlus):
         self.assertEqual(nonlinear_moe.forward, orig_nonlinear_fwd)
 
     def test_find_coalescable_moe_blocks_checks_ep_implementation(self):
-        """Only experts returning a partial sum reduced by a deferrable all-reduce are coalescable."""
-        self.assertTrue(AllReduceEP.ends_with_all_reduce)
-        self.assertFalse(AllToAllEP.ends_with_all_reduce)
-        self.assertFalse(MegaMoeEP.ends_with_all_reduce)
+        """Coalescing skips MegaMoE experts and non-all-reduce `ep_implementation` configs."""
 
-        def make_moe(ep_implementation=None):
+        def make_moe(experts_impl=None):
             moe = nn.Module()
             moe.gate = nn.Linear(8, 2)
             moe.experts = nn.Module()
             moe.experts._is_hooked = True
-            if ep_implementation is not None:
-                moe.experts._ep_implementation = ep_implementation
+            if experts_impl is not None:
+                moe.experts.config = type("Cfg", (), {"_experts_implementation": experts_impl})()
             moe.shared_experts = nn.Module()
             moe.shared_experts.down_proj = nn.Linear(8, 8)
             moe.shared_experts.down_proj._is_hooked = True
             return moe
 
-        class _PartialEP:
-            ends_with_all_reduce = True
-
-        class _FullOutputEP:
-            ends_with_all_reduce = False
-
         mgr = CommsManager()
         self.assertTrue(mgr._is_coalescable_moe(make_moe(None)))
-        self.assertTrue(mgr._is_coalescable_moe(make_moe(_PartialEP())))
-        self.assertFalse(mgr._is_coalescable_moe(make_moe(_FullOutputEP())))
+        self.assertTrue(mgr._is_coalescable_moe(make_moe("grouped_mm")))
+        self.assertFalse(mgr._is_coalescable_moe(make_moe("deepgemm_megamoe")))
+
+        group = object()
+        dummy_mesh = type("Mesh", (), {"get_group": lambda self: group})()
+        dummy_mesh_manager = type("MeshMgr", (), {"get_mesh": lambda self, _name: dummy_mesh})()
+        for ep_impl, should_coalesce in (("auto", True), ("all_reduce", True), ("all_to_all", False)):
+            moe = make_moe()
+            cfg = DistributedConfig(tp_size=2, ep_size=2, ep_implementation=ep_impl)
+            with (
+                patch("torch.distributed.is_initialized", return_value=True),
+                patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
+            ):
+                mgr.configure(moe, dummy_mesh_manager, cfg)
+            self.assertEqual("forward" in moe.__dict__, should_coalesce)
 
     def test_all_reduce_kernel_registry(self):
         """`ALL_REDUCE_KERNELS` exposes the built-in `symm_mem` kernel and accepts custom registrations."""

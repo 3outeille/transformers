@@ -34,23 +34,9 @@ from transformers.distributed.comms import (
     comms_manager,
 )
 from transformers.distributed.tensor_parallel import RowwiseParallel
+from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 from transformers.utils.import_utils import is_torch_distributed_available
-
-
-def _make_moe(*, nonlinear: bool = False, experts_impl: str | None = None) -> nn.Module:
-    moe = nn.Module()
-    moe.gate = nn.Linear(8, 2)
-    moe.experts = nn.Module()
-    moe.experts._is_hooked = True
-    moe.shared_experts = nn.Module()
-    moe.shared_experts.down_proj = nn.Linear(8, 8)
-    moe.shared_experts.down_proj._is_hooked = True
-    if nonlinear:
-        moe.post_mlp_layernorm = nn.RMSNorm(8)
-    if experts_impl is not None:
-        moe.get_experts_implementation = lambda: {"": experts_impl}
-    return moe
 
 
 @contextlib.contextmanager
@@ -144,8 +130,10 @@ def _moe_coalescing_eager_and_compile(rank):
     style.install_forward(down_proj, tp_mesh)
     down_proj._is_hooked = True
 
-    moe = _make_moe()
-    moe.gate, moe.shared_experts.down_proj = gate, down_proj
+    moe = nn.Module()
+    moe.gate, moe.experts, moe.shared_experts = gate, nn.Module(), nn.Module()
+    moe.experts._is_hooked = True
+    moe.shared_experts.down_proj = down_proj
     moe.forward = lambda h: (
         comms_manager.all_reduce_forward(h @ routed_weights[rank], ep_mesh.get_group())
         + F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
@@ -269,8 +257,17 @@ def _deepseek_v2_e2e(rank, model_dir):
 class TestCommsManager(TestCasePlus):
     def test_moe_coalescing_guards(self):
         mgr = CommsManager()
-        self.assertTrue(mgr._is_coalescable_moe(_make_moe()))
-        self.assertFalse(mgr._is_coalescable_moe(_make_moe(nonlinear=True)))
+        tiny_cfg = DeepseekV2ModelTester(None).get_config()
+
+        def hooked_moe():
+            moe = DeepseekV2Moe(tiny_cfg)
+            moe.experts._is_hooked = moe.shared_experts.down_proj._is_hooked = True
+            return moe
+
+        moe = hooked_moe()
+        self.assertTrue(mgr._is_coalescable_moe(moe))
+        moe.post_mlp_layernorm = nn.RMSNorm(tiny_cfg.hidden_size)
+        self.assertFalse(mgr._is_coalescable_moe(moe))
 
         group = object()
         mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: group))
@@ -282,7 +279,9 @@ class TestCommsManager(TestCasePlus):
             ("auto", "deepgemm_megamoe", False),
         )
         for ep_impl, experts_impl, expected in cases:
-            moe = _make_moe(experts_impl=experts_impl)
+            moe = hooked_moe()
+            if experts_impl is not None:
+                moe.get_experts_implementation = lambda impl=experts_impl: {"": impl}
             cfg = DistributedConfig(tp_size=2, ep_size=2, ep_implementation=ep_impl)
             with (
                 patch("torch.distributed.is_initialized", return_value=True),

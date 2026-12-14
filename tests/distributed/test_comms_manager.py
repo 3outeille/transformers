@@ -271,11 +271,11 @@ class TestCommsManager(TestCasePlus):
         group = object()
         mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: group))
         cases = (
-            ("auto", None, True),
-            ("auto", "grouped_mm", True),
-            ("all_reduce", None, True),
-            ("all_to_all", None, False),
-            ("auto", "deepgemm_megamoe", False),
+            ("auto", None, True),  # default EP uses AllReduceEP at inference -> coalescable
+            ("auto", "grouped_mm", True),  # grouped_mm uses AllReduceEP -> coalescable
+            ("all_reduce", None, True),  # explicit AllReduceEP -> coalescable
+            ("all_to_all", None, False),  # AllToAllEP returns full output -> skip
+            ("auto", "deepgemm_megamoe", False),  # MegaMoE uses all_gather (full output) -> skip
         )
         for ep_impl, experts_impl, expected in cases:
             moe = hooked_moe()

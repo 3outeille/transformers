@@ -169,17 +169,10 @@ class CommsManager:
                 return
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
-        """True when module linearly sums EP-sharded experts and TP-sharded shared_experts.
+        """True when module linearly sums partial outputs from EP experts and TP shared_experts.
 
-        Each check guards against a silent wrong-output bug:
-        - is_linear_moe: requires no post-combine non-linearity inside the block (e.g. AXK1MoE.post_mlp_layernorm).
-        - is_both_sharded: both branches must output partial sums; models with replicated shared_experts (e.g.
-          deepseek_v4, afmoe) would otherwise be scaled by world_size.
-        - has_no_outer_hook: skips blocks or shared_experts containers that already have their own parallel style
-          (e.g. inkling hooking shared_experts directly, or a custom tp_plan on mlp).
-        - routed_is_partial: routed experts must output a partial sum reduced by a deferrable all-reduce;
-          implementations that return full outputs (e.g. all-to-all or all-gather) would otherwise be scaled by
-          world_size.
+        Guards: linear children only (no post-combine norm), both branches sharded and reduced via
+        all-reduce (not replicated, all-to-all, or all-gather), and no outer parallel hook on module/shared.
         """
         children = module._modules
         experts = children.get("experts")

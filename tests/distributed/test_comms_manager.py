@@ -24,12 +24,15 @@ from tests.distributed_testing_utils import run_distributed
 from transformers import DeepseekV2Config, DeepseekV2ForCausalLM
 from transformers.distributed import DistributedConfig
 from transformers.distributed.comms import (
+    ALL_REDUCE_KERNELS,
+    AllReduceKernelInterface,
     CommsManager,
     SymmMemAllReduce,
     comms_manager,
 )
 from transformers.distributed.tensor_parallel import RowwiseParallel
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
+from transformers.utils.import_utils import is_torch_distributed_available
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +362,31 @@ class TestCommsManager(TestCasePlus):
         CommsManager()._install_moe_coalescing(root, object())
         self.assertTrue(getattr(linear_moe, "_comms_reduce_once_installed", False))
         self.assertFalse(getattr(nonlinear_moe, "_comms_reduce_once_installed", False))
+
+    def test_all_reduce_kernel_registry(self):
+        """`ALL_REDUCE_KERNELS` exposes the built-in `symm_mem` kernel and accepts custom registrations."""
+        if is_torch_distributed_available():
+            self.assertIn("symm_mem", ALL_REDUCE_KERNELS)
+            self.assertIs(ALL_REDUCE_KERNELS["symm_mem"], SymmMemAllReduce)
+
+        class _CustomKernel:
+            # Same uniform factory signature as every registered kernel.
+            def __init__(self, group, *, hidden_size=None, dtype=None, device=None, **_kwargs):
+                self.group, self.hidden_size, self.dtype, self.device = group, hidden_size, dtype, device
+
+        group = object()
+        try:
+            ALL_REDUCE_KERNELS.register("_test_custom_kernel", _CustomKernel)
+            self.assertIn("_test_custom_kernel", ALL_REDUCE_KERNELS)
+            self.assertIs(ALL_REDUCE_KERNELS["_test_custom_kernel"], _CustomKernel)
+
+            kernel = ALL_REDUCE_KERNELS["_test_custom_kernel"](group, hidden_size=8, dtype=torch.float32, device=None)
+            self.assertIs(kernel.group, group)
+            self.assertEqual(kernel.hidden_size, 8)
+            self.assertIs(kernel.dtype, torch.float32)
+        finally:
+            AllReduceKernelInterface._global_mapping.pop("_test_custom_kernel", None)
+        self.assertNotIn("_test_custom_kernel", ALL_REDUCE_KERNELS)
 
     def test_collectives_train_and_inference(self):
         """Baseline all_reduce_forward, all_reduce_backward, all_to_all, and all_gather match single-rank math."""

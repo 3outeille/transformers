@@ -20,6 +20,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from ..utils import is_torch_greater_or_equal
+from ..utils.generic import GeneralInterface
 from ..utils.import_utils import is_torch_available, is_torch_distributed_available
 
 
@@ -269,7 +270,14 @@ _ACTIVE_SYMM_MEM: dict[str, SymmMemAllReduce] = {}
 class SymmMemAllReduce:
     """Fast-path inference all-reduce over NVLink (`multimem_all_reduce_` when NVLS is ready, else `two_shot`)."""
 
-    def __init__(self, group, *, max_bytes: int | None = None, device: torch.device | None = None):
+    def __init__(
+        self,
+        group,
+        *,
+        max_bytes: int | None = None,
+        device: torch.device | None = None,
+        **_kwargs,
+    ):
         import torch.distributed._symmetric_memory as symm_mem
 
         self.group = group
@@ -320,6 +328,21 @@ class SymmMemAllReduce:
     def destroy(self) -> None:
         _ACTIVE_SYMM_MEM.pop(self.group_name, None)
         self._buffer = None
+
+
+class AllReduceKernelInterface(GeneralInterface):
+    """Registry of optional fast-path inference all-reduce kernels (e.g. `"symm_mem"`).
+
+    Register custom kernels with `ALL_REDUCE_KERNELS.register(name, cls)`.
+    """
+
+    _global_mapping = {}
+
+
+ALL_REDUCE_KERNELS: AllReduceKernelInterface = AllReduceKernelInterface()
+
+if is_torch_distributed_available():
+    ALL_REDUCE_KERNELS.register("symm_mem", SymmMemAllReduce)
 
 
 if is_torch_available():

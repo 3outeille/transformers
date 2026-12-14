@@ -419,23 +419,26 @@ class TestCommsManager(TestCasePlus):
             moe.gate = nn.Linear(8, 2)
             moe.experts = nn.Module()
             moe.experts._is_hooked = True
-            if experts_impl is not None:
-                moe.experts.config = type("Cfg", (), {"_experts_implementation": experts_impl})()
             moe.shared_experts = nn.Module()
             moe.shared_experts.down_proj = nn.Linear(8, 8)
             moe.shared_experts.down_proj._is_hooked = True
+            if experts_impl is not None:
+                moe.get_experts_implementation = lambda: {"": experts_impl}
             return moe
 
         mgr = CommsManager()
-        self.assertTrue(mgr._is_coalescable_moe(make_moe(None)))
-        self.assertTrue(mgr._is_coalescable_moe(make_moe("grouped_mm")))
-        self.assertFalse(mgr._is_coalescable_moe(make_moe("deepgemm_megamoe")))
-
         group = object()
         dummy_mesh = type("Mesh", (), {"get_group": lambda self: group})()
         dummy_mesh_manager = type("MeshMgr", (), {"get_mesh": lambda self, _name: dummy_mesh})()
-        for ep_impl, should_coalesce in (("auto", True), ("all_reduce", True), ("all_to_all", False)):
-            moe = make_moe()
+        cases = (
+            ("auto", None, True),
+            ("auto", "grouped_mm", True),
+            ("all_reduce", None, True),
+            ("all_to_all", None, False),
+            ("auto", "deepgemm_megamoe", False),
+        )
+        for ep_impl, experts_impl, should_coalesce in cases:
+            moe = make_moe(experts_impl)
             cfg = DistributedConfig(tp_size=2, ep_size=2, ep_implementation=ep_impl)
             with (
                 patch("torch.distributed.is_initialized", return_value=True),

@@ -138,7 +138,16 @@ class CommsManager:
             return
 
         tp_group = mesh_manager.get_mesh("tp").get_group()
-        if distributed_config.ep_size > 1 and distributed_config.ep_implementation in ("auto", "all_reduce"):
+        # Under ep_implementation="auto", MegaMoE uses all_gather (full output), not all_reduce.
+        experts_impls = (
+            model.get_experts_implementation().values() if hasattr(model, "get_experts_implementation") else ()
+        )
+        ep_uses_all_reduce = (
+            distributed_config.ep_size > 1
+            and distributed_config.ep_implementation in ("auto", "all_reduce")
+            and "deepgemm_megamoe" not in experts_impls
+        )
+        if ep_uses_all_reduce:
             ep_group = mesh_manager.get_mesh("ep").get_group()
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
                 self._install_moe_coalescing(model, tp_group, ep_group)
@@ -154,25 +163,20 @@ class CommsManager:
             self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
-        """True when module linearly sums partial outputs from EP experts and TP shared_experts.
-
-        Requires linear children only (no post-combine norm), both branches sharded and reduced via
-        all-reduce (not replicated, all-to-all, or all-gather), and no outer parallel hook on module/shared.
-        """
+        """True when module linearly sums hooked EP experts and TP shared_experts with no outer hook."""
         children = module._modules
         experts = children.get("experts")
         shared = children.get("shared_experts") or children.get("shared_expert")
+        down_proj = shared._modules.get("down_proj") if shared is not None else None
+
         # Strict allowlist of children known to be linear between routed and shared branches;
         # any extra child (e.g. post_mlp_layernorm) skips coalescing so outputs cannot silently corrupt.
         allowed_children = {"experts", "gate", "router", "shared_expert", "shared_experts", "shared_expert_gate"}
-        is_linear_moe = experts is not None and shared is not None and children.keys() <= allowed_children
-        is_both_sharded = getattr(experts, "_is_hooked", False) and getattr(
-            getattr(shared, "down_proj", None), "_is_hooked", False
-        )
-        has_no_outer_hook = not getattr(module, "_is_hooked", False) and not getattr(shared, "_is_hooked", False)
-        # Under ep_implementation="auto", MegaMoE runs all_gather (returning full outputs), not all_reduce.
-        is_megamoe = getattr(getattr(experts, "config", None), "_experts_implementation", None) == "deepgemm_megamoe"
-        return is_linear_moe and is_both_sharded and has_no_outer_hook and not is_megamoe
+        is_linear_moe = experts is not None and down_proj is not None and children.keys() <= allowed_children
+        # Both branches must return partial sums; replicated shared_experts would be scaled by world_size.
+        is_both_sharded = all(getattr(m, "_is_hooked", False) for m in (experts, down_proj))
+        has_no_outer_hook = not any(getattr(m, "_is_hooked", False) for m in (module, shared))
+        return is_linear_moe and is_both_sharded and has_no_outer_hook
 
     def _install_moe_coalescing(self, model: nn.Module, tp_group, ep_group) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded.

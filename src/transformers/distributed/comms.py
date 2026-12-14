@@ -109,7 +109,8 @@ class CommsManager:
         self._fast_kernels: dict[str, list[Callable]] = defaultdict(list)
         self._teardowns: list[Callable[[], None]] = []
         self._deferred_groups: list[tuple] = []
-        # Maps group_name -> ProcessGroup so the opaque torch.compile custom op can recover the group at runtime.
+        # torch.library.custom_op only accepts tensors and primitives (not ProcessGroup objects), and PyTorch
+        # has no public name -> ProcessGroup lookup, so we record registered groups here for fast_all_reduce.
         self._process_groups_by_name: dict[str, object] = {}
 
     def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:

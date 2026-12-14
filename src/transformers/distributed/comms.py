@@ -19,12 +19,9 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from ..utils import is_torch_greater_or_equal, logging
+from ..utils import is_torch_greater_or_equal
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import is_torch_available, is_torch_distributed_available
-
-
-logger = logging.get_logger(__name__)
 
 
 if TYPE_CHECKING:
@@ -342,15 +339,7 @@ class SymmMemAllReduce:
     Wired by CommsManager.configure when DistributedConfig.tp_all_reduce_implementation == "symm_mem".
     """
 
-    def __init__(
-        self,
-        group,
-        *,
-        model: nn.Module | None = None,
-        max_bytes: int | None = None,
-        device: torch.device | None = None,
-        **_kwargs,
-    ):
+    def __init__(self, group, *, max_bytes: int | None = None, device: torch.device | None = None, **_kwargs):
         import torch.distributed._symmetric_memory as symm_mem
 
         self.group = group

@@ -36,7 +36,6 @@ from transformers.distributed.comms import (
 from transformers.distributed.tensor_parallel import RowwiseParallel
 from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
-from transformers.utils.import_utils import is_torch_distributed_available
 
 
 @contextlib.contextmanager
@@ -81,10 +80,7 @@ def _collectives_eager_and_compile(rank):
         torch.testing.assert_close(y, torch.full_like(y, total))
         torch.testing.assert_close(x.grad, torch.full_like(x, total))
 
-
-def _overrides_and_teardown(rank):
-    pg, ws = dist.group.WORLD, float(dist.get_world_size())
-    mgr = CommsManager()
+    # Fast-kernel override (returns None to fall back) + destroy() teardown
     hits, torn_down = [0], [False]
 
     def small_only(tensor, group):
@@ -97,10 +93,11 @@ def _overrides_and_teardown(rank):
 
     mgr.register("all_reduce_forward", small_only, teardown=lambda: torn_down.__setitem__(0, True))
     with torch.no_grad():
-        torch.testing.assert_close(mgr.all_reduce_forward(torch.ones((2, 4)), pg), torch.full((2, 4), ws + 100.0))
-        torch.testing.assert_close(mgr.all_reduce_forward(torch.ones((8, 8)), pg), torch.full((8, 8), ws))
+        torch.testing.assert_close(
+            mgr.all_reduce_forward(torch.ones((2, 4)), pg), torch.full((2, 4), float(ws) + 100.0)
+        )
+        torch.testing.assert_close(mgr.all_reduce_forward(torch.ones((8, 8)), pg), torch.full((8, 8), float(ws)))
     assert hits[0] == 1
-
     mgr.destroy()
     assert torn_down[0] and not mgr._fast_kernels
 
@@ -210,19 +207,20 @@ def _deepseek_v2_e2e(rank, model_dir):
     input_ids = torch.arange(8, device=dev).unsqueeze(0)
 
     with torch.no_grad():
-        ref_fp32 = DeepseekV2ForCausalLM.from_pretrained(model_dir, dtype=torch.float32).to(dev)(input_ids).logits
-        ref_bf16 = (
-            DeepseekV2ForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16, attn_implementation="eager")
-            .to(dev)(input_ids)
-            .logits
-        )
+        ref_model = DeepseekV2ForCausalLM.from_pretrained(
+            model_dir, dtype=torch.float32, attn_implementation="eager"
+        ).to(dev)
+        ref_fp32 = ref_model(input_ids).logits
+        ref_bf16 = ref_model.to(torch.bfloat16)(input_ids).logits
 
     # 1. Default TP=EP=2: MoE coalescing drops 6 -> 4 ARs with exact logits
     with _count_all_reduces() as calls:
         model = DeepseekV2ForCausalLM.from_pretrained(
-            model_dir, distributed_config=DistributedConfig(tp_size=ws, ep_size=ws), dtype=torch.float32
+            model_dir,
+            distributed_config=DistributedConfig(tp_size=ws, ep_size=ws),
+            dtype=torch.float32,
+            attn_implementation="eager",
         )
-        assert model._comms_manager is comms_manager
         assert all(layer.mlp.forward.__name__ == "wrapped_forward" for layer in model.model.layers)
         with torch.no_grad():
             torch.testing.assert_close(model(input_ids).logits, ref_fp32, atol=1e-4, rtol=1e-4)
@@ -233,6 +231,7 @@ def _deepseek_v2_e2e(rank, model_dir):
         model_dir,
         distributed_config=DistributedConfig(tp_size=ws, ep_size=ws, ep_implementation="all_to_all"),
         dtype=torch.float32,
+        attn_implementation="eager",
     )
     assert all(layer.mlp.forward.__name__ != "wrapped_forward" for layer in model.model.layers)
     with torch.no_grad():
@@ -291,8 +290,7 @@ class TestCommsManager(TestCasePlus):
             self.assertEqual("forward" in moe.__dict__, expected)
 
     def test_all_reduce_kernel_registry_and_validation(self):
-        if is_torch_distributed_available():
-            self.assertIs(ALL_REDUCE_KERNELS["symm_mem"], SymmMemAllReduce)
+        self.assertIs(ALL_REDUCE_KERNELS["symm_mem"], SymmMemAllReduce)
 
         custom = type("_CustomKernel", (), {})
         try:
@@ -309,9 +307,6 @@ class TestCommsManager(TestCasePlus):
 
     def test_collectives_eager_and_compile(self):
         run_distributed(world_size=2, backend="gloo")(_collectives_eager_and_compile)()
-
-    def test_overrides_and_teardown(self):
-        run_distributed(world_size=2, backend="gloo")(_overrides_and_teardown)()
 
     def test_moe_coalescing_eager_and_compile(self):
         run_distributed(world_size=2, backend="gloo")(_moe_coalescing_eager_and_compile)()

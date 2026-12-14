@@ -342,7 +342,6 @@ class DistributedMixin:
             model = apply_fully_sharded_data_parallelism(model, mesh_manager, fsdp_plan, ep_plan)
 
         comms_manager.configure(model, mesh_manager, distributed_config)
-        model._comms_manager = comms_manager
 
         return model
 

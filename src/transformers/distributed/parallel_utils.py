@@ -24,8 +24,6 @@ if is_torch_available():
 if is_torch_distributed_available():
     from torch.distributed.tensor import DTensor
 
-    from .comms import _AllReduceBackward, _AllReduceForward, _WaitTensor  # noqa: F401
-
 
 class ParallelInterface(GeneralInterface):
     """Registry of the named parallel styles: `tensor_parallel.py` registers the TP styles, `expert_parallel.py` the EP ones."""

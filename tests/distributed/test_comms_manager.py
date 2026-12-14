@@ -30,6 +30,7 @@ from transformers.distributed.comms import (
     SymmMemAllReduce,
     comms_manager,
 )
+from transformers.distributed.expert_parallel import AllReduceEP, AllToAllEP, MegaMoeEP
 from transformers.distributed.tensor_parallel import RowwiseParallel
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 from transformers.utils.import_utils import is_torch_distributed_available
@@ -328,6 +329,26 @@ def _deepseek_v2_end_to_end(rank, model_dir):
         torch.testing.assert_close(dist_logits, ref_logits, atol=1e-4, rtol=1e-4)
 
 
+def _deepseek_v2_all_to_all_skips_coalescing(rank, model_dir):
+    torch.cuda.set_device(rank)
+    world_size = dist.get_world_size()
+
+    model_dist = DeepseekV2ForCausalLM.from_pretrained(
+        model_dir,
+        distributed_config=DistributedConfig(tp_size=world_size, ep_size=world_size, ep_implementation="all_to_all"),
+        dtype=torch.float32,
+    )
+    model_ref = DeepseekV2ForCausalLM.from_pretrained(model_dir, dtype=torch.float32).to(model_dist.device)
+
+    input_ids = torch.arange(8, device=model_dist.device).unsqueeze(0)
+    with torch.no_grad():
+        dist_logits = model_dist(input_ids).logits
+        ref_logits = model_ref(input_ids).logits
+
+    torch.testing.assert_close(dist_logits, ref_logits, atol=1e-4, rtol=1e-4)
+    assert all(layer.mlp.forward.__name__ != "wrapped_forward" for layer in model_dist.model.layers)
+
+
 # ---------------------------------------------------------------------------
 # Test suite
 # ---------------------------------------------------------------------------
@@ -358,6 +379,35 @@ class TestCommsManager(TestCasePlus):
         self.assertNotEqual(linear_moe.forward, orig_linear_fwd)
         self.assertNotIn("forward", nonlinear_moe.__dict__)
         self.assertEqual(nonlinear_moe.forward, orig_nonlinear_fwd)
+
+    def test_find_coalescable_moe_blocks_checks_ep_implementation(self):
+        """Only experts returning a partial sum reduced by a deferrable all-reduce are coalescable."""
+        self.assertTrue(AllReduceEP.ends_with_all_reduce)
+        self.assertFalse(AllToAllEP.ends_with_all_reduce)
+        self.assertFalse(MegaMoeEP.ends_with_all_reduce)
+
+        def make_moe(ep_implementation=None):
+            moe = nn.Module()
+            moe.gate = nn.Linear(8, 2)
+            moe.experts = nn.Module()
+            moe.experts._is_hooked = True
+            if ep_implementation is not None:
+                moe.experts._ep_implementation = ep_implementation
+            moe.shared_experts = nn.Module()
+            moe.shared_experts.down_proj = nn.Linear(8, 8)
+            moe.shared_experts.down_proj._is_hooked = True
+            return moe
+
+        class _PartialEP:
+            ends_with_all_reduce = True
+
+        class _FullOutputEP:
+            ends_with_all_reduce = False
+
+        mgr = CommsManager()
+        self.assertTrue(mgr._is_coalescable_moe(make_moe(None)))
+        self.assertTrue(mgr._is_coalescable_moe(make_moe(_PartialEP())))
+        self.assertFalse(mgr._is_coalescable_moe(make_moe(_FullOutputEP())))
 
     def test_all_reduce_kernel_registry(self):
         """`ALL_REDUCE_KERNELS` exposes the built-in `symm_mem` kernel and accepts custom registrations."""
@@ -434,3 +484,29 @@ class TestCommsManager(TestCasePlus):
         with tempfile.TemporaryDirectory() as tmpdir:
             DeepseekV2ForCausalLM(cfg).save_pretrained(tmpdir)
             run_distributed(world_size=2, backend="nccl")(_deepseek_v2_end_to_end)(tmpdir)
+
+    @require_torch_multi_gpu
+    def test_deepseek_v2_all_to_all_skips_coalescing(self):
+        """`ep_implementation="all_to_all"` returns full routed outputs, so coalescing must be skipped to preserve logits."""
+        cfg = DeepseekV2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            first_k_dense_replace=0,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            kv_lora_rank=8,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=4,
+            v_head_dim=8,
+            q_lora_rank=None,
+        )
+        torch.manual_seed(42)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            DeepseekV2ForCausalLM(cfg).save_pretrained(tmpdir)
+            run_distributed(world_size=2, backend="nccl")(_deepseek_v2_all_to_all_skips_coalescing)(tmpdir)

@@ -129,6 +129,9 @@ class EPImplementation:
 
     # Set by implementations that only run when every rank of the EP group holds the same batch, e.g. `AllReduceEP`.
     needs_shared_batch = False
+    # Set when the routed output is a partial sum reduced only by `comms_manager.all_reduce_forward`, so MoE coalescing
+    # can defer that reduction.
+    ends_with_all_reduce = False
 
     def __init__(self, experts: nn.Module, ep_mesh: DeviceMesh, tp_mesh: DeviceMesh):
         self.experts_forward = experts.forward  # the experts' own forward, on local expert ids
@@ -276,6 +279,7 @@ class AllReduceEP(EPImplementation):
     """
 
     needs_shared_batch = True
+    ends_with_all_reduce = True
 
     def __call__(self, hidden_states, top_k_index, top_k_weights):
         ep_group = self.ep_mesh.get_group()
@@ -310,6 +314,7 @@ class AutoEP(EPImplementation):
         self.all_to_all = AllToAllEP(experts, ep_mesh, tp_mesh)
         self.all_reduce = AllReduceEP(experts, ep_mesh, tp_mesh) if self.shares_batch else None
         self.megamoe = MegaMoeEP(experts, ep_mesh, tp_mesh) if _uses_megamoe(experts) else None
+        self.ends_with_all_reduce = self.all_reduce is not None and self.megamoe is None
 
     def __call__(self, hidden_states, top_k_index, top_k_weights):
         if self.megamoe is not None:
@@ -393,6 +398,7 @@ class EpDispatchExpertsParallel(ExpertParallelLayer):
                 "with `EPImplementationInterface.register`."
             )
         implementation = implementations[ep_implementation](module, ep_mesh, tp_mesh)
+        module._ep_implementation = implementation
 
         def ep_forward(hidden_states, top_k_index, top_k_weights):
             if isinstance(hidden_states, DTensor):

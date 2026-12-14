@@ -146,6 +146,9 @@ class CommsManager:
           deepseek_v4, afmoe) would otherwise be scaled by world_size.
         - has_no_outer_hook: skips blocks or shared_experts containers that already have their own parallel style
           (e.g. inkling hooking shared_experts directly, or a custom tp_plan on mlp).
+        - routed_is_partial: routed experts must output a partial sum reduced by a deferrable all-reduce;
+          implementations that return full outputs (e.g. all-to-all or all-gather) would otherwise be scaled by
+          world_size.
         """
         children = module._modules
         experts = children.get("experts")
@@ -158,7 +161,9 @@ class CommsManager:
             getattr(shared, "down_proj", None), "_is_hooked", False
         )
         has_no_outer_hook = not getattr(module, "_is_hooked", False) and not getattr(shared, "_is_hooked", False)
-        return is_linear_moe and is_both_sharded and has_no_outer_hook
+        ep_implementation = getattr(experts, "_ep_implementation", None)
+        routed_is_partial = ep_implementation is None or ep_implementation.ends_with_all_reduce
+        return is_linear_moe and is_both_sharded and has_no_outer_hook and routed_is_partial
 
     def _install_moe_coalescing(self, model: nn.Module, tp_group, ep_group) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded.

@@ -164,15 +164,15 @@ class CommsManager:
             ):
                 continue
 
-            def wrapped_forward(*args, _orig=module.forward, **kwargs):
+            def wrapped_forward(*args, original_forward=module.forward, **kwargs):
                 if torch.is_grad_enabled():  # training keeps per-op collectives so autograd/recompute stay exact
-                    return _orig(*args, **kwargs)
+                    return original_forward(*args, **kwargs)
                 self._deferred_groups.append(groups)
                 try:
-                    output = _orig(*args, **kwargs)
+                    output = original_forward(*args, **kwargs)
                 finally:
                     self._deferred_groups.pop()
-                if isinstance(output, tuple):
+                if isinstance(output, tuple):  # e.g. (hidden_states, router_logits) — only hidden_states is partial
                     return (self.all_reduce_forward(output[0], group), *output[1:])
                 return self.all_reduce_forward(output, group)
 

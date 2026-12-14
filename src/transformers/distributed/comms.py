@@ -396,9 +396,6 @@ class AllReduceKernelInterface(GeneralInterface):
             ──► CommsManager.all_reduce_forward(tensor, group)
                     ├── kernel(tensor, group) -> Tensor   (fast path)
                     └── kernel(tensor, group) -> None     (falls back to torch.distributed)
-
-    Register custom kernels with ALL_REDUCE_KERNELS.register(name, cls). Each kernel implements
-    __init__(group, *, model=None), __call__(tensor, group) -> Tensor | None, and destroy() -> None.
     """
 
     _global_mapping = {

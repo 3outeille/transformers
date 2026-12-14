@@ -95,59 +95,51 @@ def _worker_moe_coalescing_bias_and_compile(rank):
     tp_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("tp",))
     ep_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
 
-    # Build a single-GPU reference MoE: routed(x) + sigmoid(gate(x)) * shared_with_bias(x)
     torch.manual_seed(0)
     x = torch.randn(3, hidden)
-    ref_shared = nn.Linear(hidden, hidden, bias=True)
+    down_proj = nn.Linear(hidden, hidden, bias=True)
     gate = nn.Linear(hidden, 1, bias=False)
     routed_weights = [torch.randn(hidden, hidden) for _ in range(world_size)]
+
     with torch.no_grad():
-        ref_out = sum(x @ w for w in routed_weights) + F.sigmoid(gate(x)) * ref_shared(x)
+        # Single-GPU reference before sharding down_proj in place with RowwiseParallel (rank-0 bias).
+        ref_out = sum(x @ w for w in routed_weights) + F.sigmoid(gate(x)) * down_proj(x)
 
-    # Shard shared_experts.down_proj with RowwiseParallel (rank 0 adds 1x bias before reducing)
-    down_proj = nn.Linear(hidden, hidden, bias=True)
-    rowwise = RowwiseParallel()
-    rowwise.shard_param(down_proj, "weight", tp_mesh)
-    rowwise.shard_param(down_proj, "bias", tp_mesh)
-    with torch.no_grad():
-        down_proj.weight.to_local().copy_(ref_shared.weight[:, rank * chunk : (rank + 1) * chunk])
-        down_proj.bias.to_local().copy_(ref_shared.bias)
-    rowwise.install_forward(down_proj, tp_mesh)
-    down_proj._is_hooked = True
+        rowwise = RowwiseParallel()
+        rowwise.shard_param(down_proj, "weight", tp_mesh)
+        rowwise.shard_param(down_proj, "bias", tp_mesh)
+        rowwise.install_forward(down_proj, tp_mesh)
+        down_proj._is_hooked = True
 
-    moe = nn.Module()
-    moe.gate, moe.experts, moe.shared_experts = gate, nn.Module(), nn.Module()
-    moe.experts._is_hooked = True
-    moe.shared_experts.down_proj = down_proj
-    moe.forward = lambda h: (
-        comms_manager.all_reduce_forward(h @ routed_weights[rank], ep_mesh.get_group())
-        + F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
-    )
+        moe = nn.Module()
+        moe.gate, moe.experts, moe.shared_experts = gate, nn.Module(), nn.Module()
+        moe.experts._is_hooked = True
+        moe.shared_experts.down_proj = down_proj
+        moe.forward = lambda h: (
+            comms_manager.all_reduce_forward(h @ routed_weights[rank], ep_mesh.get_group())
+            + F.sigmoid(gate(h)) * down_proj(h[:, rank * chunk : (rank + 1) * chunk])
+        )
 
-    # Before coalescing: 2 all-reduces (EP routed + TP shared); after coalescing: 1 all-reduce
-    with _count_all_reduces() as calls:
-        with torch.no_grad():
+        # 1. Eager: 2 inner all-reduces (EP + TP) collapse to 1 on block exit with exact 1x bias.
+        with _count_all_reduces() as calls:
             torch.testing.assert_close(moe(x), ref_out, atol=1e-5, rtol=1e-5)
-        assert calls[0] == 2
+            assert calls[0] == 2
 
-        calls[0] = 0
-        comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
-        with torch.no_grad():
+            calls[0] = 0
+            comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
             torch.testing.assert_close(moe(x), ref_out, atol=1e-5, rtol=1e-5)
-        assert calls[0] == 1
+            assert calls[0] == 1
 
-    # Under torch.compile(fullgraph=True), the traced graph contains exactly 1 all_reduce node
-    ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
-    ar_node_counts = []
-
-    def count_ar_nodes(gm, _example_inputs):
-        ar_node_counts.append(sum(n.target in ar_targets for n in gm.graph.nodes))
-        return gm
-
-    compiled = torch.compile(moe, backend=count_ar_nodes, fullgraph=True)
-    with torch.no_grad():
+        # 2. torch.compile(fullgraph=True): traced FX graph contains exactly 1 all_reduce node.
+        ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
+        ar_node_counts = []
+        compiled = torch.compile(
+            moe,
+            backend=lambda gm, _: (ar_node_counts.append(sum(n.target in ar_targets for n in gm.graph.nodes)), gm)[1],
+            fullgraph=True,
+        )
         torch.testing.assert_close(compiled(x), ref_out, atol=1e-5, rtol=1e-5)
-    assert ar_node_counts == [1]
+        assert ar_node_counts == [1]
 
 
 def _worker_symm_mem_kernel(rank):

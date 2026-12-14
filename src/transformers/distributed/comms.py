@@ -168,7 +168,21 @@ class CommsManager:
         return is_linear_moe and is_both_sharded and has_no_outer_hook
 
     def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups: tuple | None = None) -> None:
-        """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded."""
+        """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded.
+
+        Under `tp_size == ep_size > 1`, addition is linear so two inner all-reduces collapse into one on block exit:
+
+            Before (2 all-reduces):                      After (1 all-reduce):
+              experts ──► AR(ep) ─┐                        experts ──────────┐
+                                  ├──► (+) ──► out                           ├──► (+) ──► AR ──► out
+              shared  ──► AR(tp) ─┘                        shared  ──────────┘
+
+        Skipped when a non-linear op lives inside the block (e.g. `AXK1MoE.post_mlp_layernorm`):
+
+              experts ──┐
+                        ├──► (+) ──► RMSNorm ──► AR      WRONG: AR(RMSNorm(a + b)) != RMSNorm(AR(a + b))
+              shared  ──┘
+        """
         groups = defer_groups or (group,)
         for module in model.modules():
             if self._is_coalescable_moe(module):

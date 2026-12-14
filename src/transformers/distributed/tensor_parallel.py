@@ -267,42 +267,37 @@ class RowwiseParallel(TensorParallelLayer):
             x = x.to_local()
         return (x,) + args[1:], kwargs
 
-    def _use_local_inference_all_reduce(self, module) -> bool:
-        return (
-            isinstance(module, torch.nn.Linear)
-            and not torch.is_grad_enabled()
-            and isinstance(self.output_layouts, Replicate)
-        )
-
     @contextlib.contextmanager
     def context_around_forward(self, module, mesh):
         if not self.should_use_local_tensors(module):
             yield
         else:
-            # On the local inference path, keep `bias` on rank 0 only so the matmul includes `1 * bias`
-            # automatically — whether `all_reduce` executes immediately, is deferred, or is FX-fused.
-            # On the DTensor/training path, hide `bias` on all ranks and add it once after `redistribute`.
-            process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-            keep_rank0_bias = self._use_local_inference_all_reduce(module) and dist.get_rank(process_group) == 0
+            # A rowwise local forward must produce only its partial matmul. If we don't hide
+            # the bias, we will be adding the bias x world_size times which is not correct.
+            # We should add it once after the all_reduce (redistribute).
             bias = module._parameters.get("bias")
-            hide_bias = bias is not None and not keep_rank0_bias
-            if hide_bias:
+            if bias is not None:
                 module._parameters["bias"] = None
             try:
                 with _use_local_dtensor_params(module):
                     yield
             finally:
-                if hide_bias:
+                if bias is not None:
                     module._parameters["bias"] = bias
 
     def transform_output_post_forward(self, module, output, mesh):
         use_local_inference_path = (
-            self._use_local_inference_all_reduce(module)
+            isinstance(module, torch.nn.Linear)
             and not isinstance(output, DTensor)
+            and isinstance(self.output_layouts, Replicate)
             and not output.requires_grad
         )
         if use_local_inference_path:
             process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
+            # Add bias on rank 0 before reducing so deferred/coalesced all-reduces still sum 1 * bias.
+            bias = module._parameters.get("bias")
+            if bias is not None and dist.get_rank(process_group) == 0:
+                output = output + (bias.to_local() if isinstance(bias, DTensor) else bias)
             output = comms_manager.all_reduce_forward(output, process_group)
         else:
             # Dtensor tracks whether the result is partial, sharded, or replicated.

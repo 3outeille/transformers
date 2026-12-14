@@ -93,18 +93,6 @@ if is_torch_distributed_available():
             return grad
 
 
-def _group_ranks(group) -> frozenset[int]:
-    return frozenset(dist.get_process_group_ranks(group))
-
-
-def _reduce_output(output, reduce_fn: Callable[[torch.Tensor], torch.Tensor]):
-    if isinstance(output, torch.Tensor):
-        return reduce_fn(output)
-    if isinstance(output, tuple) and output and isinstance(output[0], torch.Tensor):
-        return (reduce_fn(output[0]), *output[1:])
-    return output
-
-
 # ---------------------------------------------------------------------------
 # 2. CommsManager — one owner for dispatch, coalescing, and fast-path kernels
 # ---------------------------------------------------------------------------
@@ -174,10 +162,10 @@ class CommsManager:
         if name is not None:
             ranks = self._rank_cache.get(name)
             if ranks is None:
-                ranks = _group_ranks(group)
+                ranks = frozenset(dist.get_process_group_ranks(group))
                 self._rank_cache[name] = ranks
             return ranks
-        return _group_ranks(group)
+        return frozenset(dist.get_process_group_ranks(group))
 
     @contextlib.contextmanager
     def defer_all_reduce(self, group):
@@ -206,7 +194,9 @@ class CommsManager:
                 return original_forward(*args, **kwargs)
             with self.defer_all_reduce(group):
                 output = original_forward(*args, **kwargs)
-            return _reduce_output(output, lambda t: self.all_reduce(t, group))
+            if isinstance(output, tuple):
+                return (self.all_reduce(output[0], group), *output[1:])
+            return self.all_reduce(output, group)
 
         module.forward = wrapped_forward
         module._comms_reduce_once_installed = True
@@ -296,7 +286,7 @@ class SymmMemAllReduce:
 
         self.group = group
         self.group_name = group.group_name
-        self._ranks = _group_ranks(group)
+        self._ranks = comms_manager._ranks_of(group)
         self.max_bytes = (
             max_bytes if max_bytes is not None else (512 * 1024 if len(self._ranks) > 4 else 2 * 1024 * 1024)
         )
@@ -327,7 +317,7 @@ class SymmMemAllReduce:
             or torch.is_grad_enabled()
             or not tensor.is_cuda
             or tensor.dtype not in _SYMM_MEM_DTYPES
-            or (group is not self.group and _group_ranks(group) != self._ranks)
+            or (group is not self.group and comms_manager._ranks_of(group) != self._ranks)
         ):
             return None
 

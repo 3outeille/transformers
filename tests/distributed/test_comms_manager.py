@@ -199,7 +199,12 @@ def _moe_coalescing_with_bias_and_gate(rank):
         torch.testing.assert_close(unfused, ref_out, atol=1e-5, rtol=1e-5)
 
         calls[0] = 0
-        comms_manager.reduce_once(moe, tp_mesh.get_group(), only_when=lambda: not torch.is_grad_enabled())
+        comms_manager.reduce_once(
+            moe,
+            tp_mesh.get_group(),
+            defer_groups=(tp_mesh.get_group(), ep_mesh.get_group()),
+            only_when=lambda: not torch.is_grad_enabled(),
+        )
         with torch.no_grad():
             coalesced = moe(x)
         assert calls[0] == 1  # ep_group + tp_group collapsed to 1 AR, preserving 1x bias
@@ -222,7 +227,12 @@ def _reduce_once_under_compile(rank):
     with torch.no_grad():
         ref = block(a.clone(), b.clone())
 
-    comms_manager.reduce_once(block, tp_mesh.get_group(), only_when=lambda: not torch.is_grad_enabled())
+    comms_manager.reduce_once(
+        block,
+        tp_mesh.get_group(),
+        defer_groups=(tp_mesh.get_group(), ep_mesh.get_group()),
+        only_when=lambda: not torch.is_grad_enabled(),
+    )
 
     ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
     ar_nodes = []

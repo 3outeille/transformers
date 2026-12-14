@@ -110,8 +110,7 @@ class CommsManager:
     def __init__(self):
         self._overrides: dict[str, list[Callable]] = defaultdict(list)
         self._teardowns: list[Callable[[], None]] = []
-        self._deferred_ranks: list[frozenset[int]] = []
-        self._rank_cache: dict[str, frozenset[int]] = {}
+        self._deferred_groups: list[tuple] = []
 
     def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:
         self._overrides[op_name].append(fn)
@@ -123,8 +122,7 @@ class CommsManager:
             teardown()
         self._overrides.clear()
         self._teardowns.clear()
-        self._deferred_ranks.clear()
-        self._rank_cache.clear()
+        self._deferred_groups.clear()
 
     def configure(
         self,
@@ -139,10 +137,10 @@ class CommsManager:
         if distributed_config.tp_size > 1 and distributed_config.ep_size > 1:
             tp_group = mesh_manager.get_mesh("tp").get_group()
             ep_group = mesh_manager.get_mesh("ep").get_group()
-            if self._ranks_of(tp_group) == self._ranks_of(ep_group):
-                self._install_moe_coalescing(model, tp_group)
+            if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
+                self._install_moe_coalescing(model, tp_group, defer_groups=(tp_group, ep_group))
 
-    def _install_moe_coalescing(self, model: nn.Module, group) -> None:
+    def _install_moe_coalescing(self, model: nn.Module, group, *, defer_groups=None) -> None:
         """Coalesce sibling all-reduces in MoE blocks whose routed experts (EP) and shared MLP (TP) are both sharded."""
         for module in model.modules():
             children = dict(module.named_children())
@@ -155,32 +153,25 @@ class CommsManager:
                 and getattr(getattr(shared, "down_proj", None), "_is_hooked", False)  # shared MLP all-reduces on TP
                 and not getattr(shared, "_is_hooked", False)  # shared container has no separate parallel style
             ):
-                self.reduce_once(module, group, only_when=lambda: not torch.is_grad_enabled())
-
-    def _ranks_of(self, group) -> frozenset[int]:
-        name = getattr(group, "group_name", None)
-        if name is not None:
-            ranks = self._rank_cache.get(name)
-            if ranks is None:
-                ranks = frozenset(dist.get_process_group_ranks(group))
-                self._rank_cache[name] = ranks
-            return ranks
-        return frozenset(dist.get_process_group_ranks(group))
+                self.reduce_once(
+                    module, group, defer_groups=defer_groups, only_when=lambda: not torch.is_grad_enabled()
+                )
 
     @contextlib.contextmanager
-    def defer_all_reduce(self, group):
-        """Defer `all_reduce` calls on `group` (or any group with identical member ranks) until context exit."""
-        self._deferred_ranks.append(self._ranks_of(group))
+    def defer_all_reduce(self, *groups):
+        """Defer `all_reduce` calls on `groups` until context exit."""
+        self._deferred_groups.append(groups)
         try:
             yield
         finally:
-            self._deferred_ranks.pop()
+            self._deferred_groups.pop()
 
     def reduce_once(
         self,
         module: nn.Module,
         group,
         *,
+        defer_groups: tuple | None = None,
         only_when: Callable[[], bool] | None = None,
     ) -> nn.Module:
         """Collapse inner sibling all-reduces on `group` into one reduce on exit (works in eager and `torch.compile`)."""
@@ -188,11 +179,12 @@ class CommsManager:
             return module
 
         original_forward = module.forward
+        groups = defer_groups or (group,)
 
         def wrapped_forward(*args, **kwargs):
             if only_when is not None and not only_when():
                 return original_forward(*args, **kwargs)
-            with self.defer_all_reduce(group):
+            with self.defer_all_reduce(*groups):
                 output = original_forward(*args, **kwargs)
             if isinstance(output, tuple):
                 return (self.all_reduce(output[0], group), *output[1:])
@@ -205,7 +197,7 @@ class CommsManager:
     def all_reduce(self, tensor: torch.Tensor, group) -> torch.Tensor:
         if dist.get_world_size(group) <= 1:
             return tensor
-        if self._deferred_ranks and self._ranks_of(group) in self._deferred_ranks:
+        if self._deferred_groups and any(group in groups for groups in self._deferred_groups):
             return tensor
 
         for fn in self._overrides["all_reduce"]:
@@ -286,10 +278,9 @@ class SymmMemAllReduce:
 
         self.group = group
         self.group_name = group.group_name
-        self._ranks = comms_manager._ranks_of(group)
-        self.max_bytes = (
-            max_bytes if max_bytes is not None else (512 * 1024 if len(self._ranks) > 4 else 2 * 1024 * 1024)
-        )
+        world_size = dist.get_world_size(group)
+        self.max_bytes = max_bytes if max_bytes is not None else (512 * 1024 if world_size > 4 else 2 * 1024 * 1024)
+
         self.device = device or torch.device("cuda", torch.cuda.current_device())
 
         if not is_torch_greater_or_equal("2.11") and hasattr(symm_mem, "enable_symm_mem_for_group"):
@@ -317,7 +308,7 @@ class SymmMemAllReduce:
             or torch.is_grad_enabled()
             or not tensor.is_cuda
             or tensor.dtype not in _SYMM_MEM_DTYPES
-            or (group is not self.group and comms_manager._ranks_of(group) != self._ranks)
+            or group is not self.group
         ):
             return None
 

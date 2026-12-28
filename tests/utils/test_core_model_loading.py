@@ -14,6 +14,7 @@
 import copy
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -32,6 +33,7 @@ from transformers.core_model_loading import (
     ConversionOps,
     ErnieFuseAndSplitTextVisionExperts,
     GroupWeightRename,
+    Inkling2LoopDequantizeExperts,
     LinearToConv3d,
     MergeModulelist,
     PermuteForRope,
@@ -379,6 +381,48 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             converted["model.layers.0.experts.gate_up_proj.weight"],
             torch.tensor([[[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]]),
         )
+
+    def test_replicated_conversion_source_is_loaded_whole_on_every_rank(self):
+        class DummyExpertsModel(PreTrainedModel):
+            def __init__(self, config):
+                super().__init__(config)
+                self.down_proj = nn.Parameter(torch.empty(1, 2, 16, dtype=torch.float32))
+
+        model = DummyExpertsModel(PreTrainedConfig())
+        state_dict = {
+            "w2_weight": torch.full((2, 2, 8), 0x22, dtype=torch.uint8),  # E2M1 code 2 -> 1.0
+            "w2_weight_scale": torch.ones(2, 2, 1, dtype=torch.float32),
+            "w2_weight_amax": torch.tensor([4.0, 8.0], dtype=torch.float32),
+            "w2_weight_outer_scale_denominator": torch.tensor([2.0], dtype=torch.float32),
+        }
+        weight_mapping = [
+            WeightConverter(
+                source_patterns=[
+                    "w2_weight",
+                    "w2_weight_scale",
+                    "w2_weight_amax",
+                    "w2_weight_outer_scale_denominator",
+                ],
+                target_patterns="down_proj",
+                operations=[Inkling2LoopDequantizeExperts()],
+                replicated_source_patterns="w2_weight_outer_scale_denominator",
+            )
+        ]
+
+        rank1_shard_op = _make_dtensor_shard_op(
+            FakeMesh(shape=(2,), rank=1), [Shard(0)], param_shape=(2, 2, 16), local_shape=(1, 2, 16)
+        )
+        with (
+            patch("transformers.core_model_loading.is_dtensor", lambda t: not isinstance(t, nn.Parameter)),
+            patch("transformers.core_model_loading.DtensorShardOperation", return_value=rank1_shard_op),
+        ):
+            loading_info, _ = convert_and_load_state_dict_in_model(
+                model, state_dict, LoadStateDictConfig(weight_mapping=weight_mapping)
+            )
+
+        self.assertEqual(loading_info.conversion_errors, {})
+        # Rank 1 owns expert 1: 1.0 * 1.0 * (amax=8.0 / denominator=2.0) = 4.0
+        torch.testing.assert_close(model.down_proj, torch.full((1, 2, 16), 4.0))
 
     def test_moe_and_qkv_conversion(self):
         model = DummyRoot(PreTrainedConfig())

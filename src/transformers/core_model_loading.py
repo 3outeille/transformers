@@ -1372,7 +1372,7 @@ class LayerPairCollapse(WeightRenaming):
 
 
 class WeightConverter(WeightTransform):
-    __slots__ = ("operations", "force_cpu")
+    __slots__ = ("operations", "force_cpu", "replicated_source_patterns")
 
     def __init__(
         self,
@@ -1380,10 +1380,16 @@ class WeightConverter(WeightTransform):
         target_patterns: str | list[str],
         operations: list[ConversionOps],
         force_cpu: bool = False,
+        replicated_source_patterns: str | list[str] | set[str] | None = None,
     ):
         super().__init__(source_patterns, target_patterns)
         self.operations: list[ConversionOps] = operations
         self.force_cpu = force_cpu
+        self.replicated_source_patterns = (
+            {replicated_source_patterns}
+            if isinstance(replicated_source_patterns, str)
+            else set(replicated_source_patterns or ())
+        )
 
         if bool(len(self.source_patterns) - 1) + bool(len(self.target_patterns) - 1) >= 2:
             if not any(op.supports_many_to_many for op in self.operations):
@@ -1396,6 +1402,7 @@ class WeightConverter(WeightTransform):
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightConverter:
         # a quantizer copies a converter for its scales, which must convert on cpu too
         kwargs.setdefault("force_cpu", self.force_cpu)
+        kwargs.setdefault("replicated_source_patterns", self.replicated_source_patterns)
         return super().copy(source_patterns, target_patterns, **kwargs)
 
     def convert(
@@ -1940,14 +1947,16 @@ def convert_and_load_state_dict_in_model(
             # 4. Handle DTensor sharding or device_map placement
             param_device = get_device(device_map, renamed_key, valid_torch_device=True)
             sharding_op = None
-            if is_dtensor(empty_param):
+            if is_dtensor(empty_param) and not (
+                isinstance(mapping, WeightConverter) and source_pattern in mapping.replicated_source_patterns
+            ):
                 sharding_op = DtensorShardOperation(empty_param)
 
             # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
             # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
             # not `tp_plan`, since tp shards locally first and the conversion spike is small.
             # TODO: move comment to the force_cpu doc, the flow is broken.
-            if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
+            if not is_dtensor(empty_param) and isinstance(mapping, WeightConverter) and mapping.force_cpu:
                 param_device = "cpu"
 
             future_or_tensor = spawn_materialize(

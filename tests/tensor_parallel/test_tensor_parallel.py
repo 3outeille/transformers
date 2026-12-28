@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import concurrent.futures
 import math
 import tempfile
 from unittest.mock import patch
@@ -518,6 +519,34 @@ class TestUnitParallel(TestCasePlus):
         self._shard(attention.q_proj, "weight", ALL_PARALLEL_STYLES["unit_colwise"], manager, config)
         self._shard(attention.o_proj, "weight", ALL_PARALLEL_STYLES["unit_rowwise"], manager, config)
         self.assertIs(attention.q_proj._unit_mesh, attention.o_proj._unit_mesh, "the unit mesh is built once")
+
+
+def _test_forward_in_another_thread_impl(_rank, model_path):
+    model_tp = LlamaForCausalLM.from_pretrained(
+        model_path, distributed_config=DistributedConfig(tp_size=dist.get_world_size())
+    )
+    model = LlamaForCausalLM.from_pretrained(model_path).to(model_tp.device)
+    input_ids = torch.arange(model.config.vocab_size, device=model_tp.device)[None]
+
+    def forward():
+        with torch.no_grad():
+            return model_tp(input_ids).logits
+
+    forward()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        threaded_logits = pool.submit(forward).result()
+
+    with torch.no_grad():
+        torch.testing.assert_close(threaded_logits.cpu(), model(input_ids).logits.cpu())
+
+
+@is_tensor_parallel_test
+class TestTensorParallelThreads(TestCasePlus):
+    @require_torch_non_single_accelerator
+    def test_forward_in_another_thread(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            LlamaForCausalLM(_tiny_llama_config(pad_token_id=60)).save_pretrained(tmp_dir)
+            run_distributed(world_size=2)(_test_forward_in_another_thread_impl)(tmp_dir)
 
 
 class TestTensorParallelTiedWeights(TestCasePlus):
